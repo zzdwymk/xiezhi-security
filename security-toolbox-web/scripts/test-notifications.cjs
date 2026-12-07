@@ -21,7 +21,6 @@ function harness() {
     setTimeout: fn => { const id = ++timerId; timers.set(id, fn); return id; }, clearTimeout: id => timers.delete(id),
   });
   function load(name) {
-    if (name === './aiPresentation') return { severityLabel: s => ({HIGH: '高危', CRITICAL: '严重', MEDIUM: '中危'}[s] || s) };
     if (name === './errorMessage') return { toErrorMessage: (value, fallback) => value || fallback };
     if (modules.has(name)) return modules.get(name).exports;
     const module = { exports: {} }; modules.set(name, module);
@@ -47,6 +46,77 @@ const notice = (id, extra = {}) => ({ id, eventKey: 'task:' + id, category: 'tas
 let passed = 0;
 async function test(name, run) { await run(); console.log('PASS ' + name); passed++; }
 (async () => {
+  await test('notification tool labels never use the AI raw-code fallback', () => {
+    const h = harness();
+    for (const code of ['http_headers', 'HTTP_HEADERS', 'tcp_ports', 'nmap_service_scan', 'dir_scan', 'nuclei_scan', 'fscan_scan', 'retrieve_project_context', 'zap_fuzz']) {
+      const label = h.utils.notificationToolLabel(code);
+      assert.match(label, /[\u3400-\u9fff]/);
+      assert.ok(!label.toLowerCase().includes(code.toLowerCase()));
+    }
+    for (const code of ['new_scanner', 'customScanner', '__proto__', '', 'unknown']) {
+      assert.equal(h.utils.notificationToolLabel(code), '安全检查');
+    }
+  });
+  await test('legacy server and cached text is localized without changing identity, routing or source', () => {
+    const h = harness();
+    const original = notice(4437, {eventKey:'task:4437:http_headers:REJECTED',outcome:'error',
+      title:'http_headers 任务未能进入执行队列',body:'http_headers · 任务 #4437：本地队列已满；future_probe 不可用',
+      route:'/tasks?taskId=4437&tool=http_headers'});
+    const [readable] = h.utils.prepareNotifications([original], h.utils.normalizeNotificationPreferences());
+    assert.equal(readable.title, 'HTTP 安全响应头检查 任务未能进入执行队列');
+    assert.equal(readable.body, 'HTTP 安全响应头检查 · 任务 #4437：本地队列已满；安全检查 不可用');
+    assert.equal(readable.eventKey, original.eventKey);
+    assert.equal(readable.route, original.route);
+    assert.equal(readable.outcome, original.outcome);
+    assert.equal(readable.id, original.id);
+    assert.match(original.body, /^http_headers/, 'sanitizing must not mutate shared or cached source objects');
+    for (const text of ['customScanner · 任务 #5：失败', '任务「customScanner」已中断', '计划 #6（future-probe）：失败']) {
+      assert.match(h.utils.notificationText(text), /安全检查/);
+      assert.doesNotMatch(h.utils.notificationText(text), /customScanner|future-probe/);
+    }
+    assert.equal(h.utils.notificationText('HTTP 安全响应头检查 · 任务 #1：结果已保存'), 'HTTP 安全响应头检查 · 任务 #1：结果已保存');
+  });
+  await test('all delivery channels sanitize old tool codes while keeping duplicate keys', async () => {
+    for (const mode of ['foreground', 'desktop', 'browser']) {
+      const h = harness();
+      if (mode !== 'foreground') h.background();
+      if (mode === 'desktop') h.desktop();
+      const source = notice(4437, {eventKey:'task:4437:http_headers:REJECTED',outcome:'error',
+        title:'future_probe 执行失败',body:'http_headers · 任务 #4437：本地队列已满',route:'/tasks?taskId=4437'});
+      await h.delivery([source]);
+      await h.delivery([source]);
+      const delivered = mode === 'foreground' ? h.shown[0].notice : mode === 'desktop' ? h.native[0] : h.browser[0];
+      const body = mode === 'browser' ? delivered.payload.body : delivered.body;
+      assert.doesNotMatch(delivered.title + body, /http_headers|future_probe/);
+      assert.match(body, /HTTP 安全响应头检查/);
+      assert.equal((mode === 'foreground' ? h.shown : mode === 'desktop' ? h.native : h.browser).length, 1);
+      assert.equal(mode === 'browser' ? delivered.payload.tag : delivered.eventKey, source.eventKey);
+    }
+  });
+  await test('local workflow skip notices sanitize unknown tools before dispatch', async () => {
+    const h = harness(), dispatched = [];
+    h.utils.setNotificationDispatcher(async value => dispatched.push(value));
+    await h.utils.notifyWorkflowSkipped({count:4,labels:['http_headers','nmap_service_scan','future_probe','customScanner']});
+    assert.equal(dispatched.length, 1);
+    assert.match(dispatched[0].body, /HTTP 安全响应头检查/);
+    assert.match(dispatched[0].body, /Nmap 服务识别/);
+    assert.match(dispatched[0].body, /安全检查/);
+    assert.doesNotMatch(dispatched[0].body, /http_headers|nmap_service_scan|future_probe|customScanner/);
+    assert.equal(h.utils.notificationText('已跳过 2 个步骤（含受影响的后继步骤）：customScanner、http_headers。'),
+      '已跳过 2 个步骤（含受影响的后继步骤）：安全检查、HTTP 安全响应头检查。');
+    assert.equal(dispatched[0].route, '/workflow');
+    assert.match(dispatched[0].eventKey, /^workflow-skip:/);
+  });
+  await test('aggregated legacy notices retain batch identities and filter before grouping', () => {
+    const h = harness(), sources = Array.from({length:4}, (_, i) => notice(i + 1, {
+      eventKey:`task:${i + 1}:http_headers:SUCCESS`,title:'http_headers 已完成',body:'http_headers · 任务 #1：结果已保存'}));
+    const preferences = h.utils.normalizeNotificationPreferences();
+    const [batch] = h.utils.prepareNotifications(sources, preferences);
+    assert.equal(batch.eventKey, `batch:${sources[0].eventKey}:${sources[3].eventKey}`);
+    assert.equal(batch.route, '/tasks');
+    assert.doesNotMatch(batch.title + batch.body, /http_headers/);
+    assert.equal(h.utils.prepareNotifications(sources, {...preferences,taskCompleteNotifications:false}).length, 0);
+  });
   await test('expired session notification clicks never navigate', async () => {
     const foreground = harness();
     await foreground.delivery([notice(900)]);

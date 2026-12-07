@@ -1,3 +1,5 @@
+const { notificationText } = require("./notification-presentation.cjs");
+
 const SEVERITIES = new Set(["CRITICAL", "HIGH", "MEDIUM", "LOW"]);
 const DEFAULT_SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM"];
 const BOOLEAN_SETTINGS = [
@@ -74,8 +76,8 @@ function createNotificationCenter({ Notification, getSettings, getWindow, maxKey
       try {
         const route = safeNotificationRoute(payload.route);
         const notification = new Notification({
-          title: typeof payload.title === "string" && payload.title.trim() ? payload.title.slice(0, 150) : "系统通知",
-          body: typeof payload.body === "string" ? payload.body.slice(0, 600) : "请打开应用查看详情。",
+          title: typeof payload.title === "string" && payload.title.trim() ? notificationText(payload.title).slice(0, 150) : "系统通知",
+          body: typeof payload.body === "string" ? notificationText(payload.body).slice(0, 600) : "请打开应用查看详情。",
           silent: false,
         });
         activeNotifications.add(notification);

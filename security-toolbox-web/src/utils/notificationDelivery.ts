@@ -1,4 +1,4 @@
-import { loadNotificationPreferences, matchingSeverities, notificationRoute, prepareNotifications, type SystemNotice } from "./notifications";
+import { loadNotificationPreferences, matchingSeverities, notificationRoute, prepareNotifications, readableNotification, type SystemNotice } from "./notifications";
 import { severityLabel } from "./aiPresentation";
 import { toErrorMessage } from "./errorMessage";
 
@@ -27,11 +27,11 @@ export function createNotificationDelivery(options: NotificationDeliveryOptions)
       const baseBody = original.outcome === "success" ? original.body : toErrorMessage(original.body, "请打开详情查看执行结果。");
       const findingHint = highlight && ["task", "workflow"].includes(original.category)
         ? ` 已保存结果包含${levels.map(severityLabel).join("、")}漏洞。` : "";
-      const notice = { ...original,
+      const notice = readableNotification({ ...original,
         title: highlight && original.category === "task" && original.outcome === "success"
           ? `发现${levels.map(severityLabel).join("、")}漏洞` : original.title,
         body: baseBody + findingHint,
-      };
+      });
       const destination = notificationRoute(notice.route);
       const open = () => { if (destination && options.isCurrent()) options.navigate(destination); };
       const background = document.hidden || !document.hasFocus();

@@ -133,6 +133,43 @@ class NotificationServiceTests {
     assertThat(event.severities()).containsExactly("HIGH");
   }
 
+  @Test void publicationSanitizesOnlyVisibleTextAndKeepsRawProtocolFields() {
+    String key = "task:4437:http_headers:REJECTED";
+    String route = "/tasks?taskId=4437&tool=http_headers";
+    service.publish(key, null, false, "task", "error", "http_headers 执行失败",
+        "http_headers · 任务 #4437：本地队列已满", route, List.of("HIGH"));
+    var stored = repository.findAll().get(0);
+    assertThat(stored.getTitle()).isEqualTo("HTTP 安全响应头检查 执行失败");
+    assertThat(stored.getBody()).isEqualTo("HTTP 安全响应头检查 · 任务 #4437：本地队列已满");
+    assertThat(stored.getEventKey()).isEqualTo(key);
+    assertThat(stored.getRoute()).isEqualTo(route);
+    assertThat(stored.getOutcome()).isEqualTo("error");
+    assertThat(service.feed(0L, 100).items().get(0).eventKey()).isEqualTo(key);
+  }
+
+  @Test void legacyStoredPayloadsAreSanitizedOnReadWithoutRewritingTheRecordOrCursor() {
+    SystemNotification legacy = new SystemNotification();
+    legacy.setEventKey("task:77:future_probe:FAILED");
+    legacy.setCategory("task");
+    legacy.setOutcome("error");
+    legacy.setTitle("future_probe 执行失败");
+    legacy.setBody("任务「customScanner」已标记为失败，future_probe 不可用。");
+    legacy.setRoute("/tasks?taskId=77&tool=future_probe");
+    legacy.setSeverities("HIGH");
+    repository.saveAndFlush(legacy);
+    var feed = service.feed(0L, 100);
+    var item = feed.items().get(0);
+    assertThat(item.title()).isEqualTo("安全检查 执行失败");
+    assertThat(item.body()).isEqualTo("任务「安全检查」已标记为失败，安全检查 不可用。");
+    assertThat(item.eventKey()).isEqualTo(legacy.getEventKey());
+    assertThat(item.route()).isEqualTo(legacy.getRoute());
+    assertThat(item.outcome()).isEqualTo(legacy.getOutcome());
+    assertThat(item.severities()).containsExactly("HIGH");
+    assertThat(feed.cursor()).isEqualTo(repository.currentCursor());
+    assertThat(repository.findById(legacy.getId()).orElseThrow().getBody()).isEqualTo(legacy.getBody());
+    assertThat(legacy.getBody()).contains("customScanner", "future_probe");
+  }
+
   private void saveFinding(Long taskId, String severity) {
     var finding = new com.bachelor.toolbox.finding.Finding();
     finding.setTaskId(taskId);

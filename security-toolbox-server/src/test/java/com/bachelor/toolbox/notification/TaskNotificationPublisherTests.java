@@ -56,6 +56,34 @@ class TaskNotificationPublisherTests {
         anyString(), anyString(), eq("/tasks?taskId=8"), eq(List.of("LOW")));
   }
 
+  @Test void taskNotificationUsesTheRegistryReadableNameWithoutChangingItsProtocol() {
+    var tools = mock(com.bachelor.toolbox.tool.SecurityToolRegistry.class);
+    var tool = mock(com.bachelor.toolbox.tool.SecurityTool.class);
+    when(tools.require("http_headers")).thenReturn(tool);
+    when(tool.displayName()).thenReturn("授权安全响应头检查");
+    SecurityTask task = task("REJECTED");
+    task.setToolCode("http_headers");
+    task.setErrorMessage("http_headers：本地队列已满");
+    new TaskNotificationPublisher(notifications, tools).publish(task);
+    verify(notifications).publish(eq("task:8:REJECTED"), eq(5L), eq(false), eq("task"), eq("error"),
+        eq("安全任务未能进入执行队列"),
+        eq("授权安全响应头检查 · 任务 #8：授权安全响应头检查：本地队列已满"),
+        eq("/tasks?taskId=8"), anyList());
+  }
+
+  @ParameterizedTest @ValueSource(strings = {"future_probe", "customScanner", ""})
+  void unknownToolsUseSafeChineseFallbackEvenInsideErrorDetails(String code) {
+    SecurityTask task = task("FAILED");
+    task.setToolCode(code);
+    task.setErrorMessage(code.isEmpty() ? "执行失败" : code + " 执行失败");
+    publisher.publish(task);
+    var body = org.mockito.ArgumentCaptor.forClass(String.class);
+    verify(notifications).publish(eq("task:8:FAILED"), eq(5L), eq(false), eq("task"), eq("error"),
+        anyString(), body.capture(), eq("/tasks?taskId=8"), anyList());
+    assertThat(body.getValue()).startsWith("安全检查 · 任务 #8：");
+    if (!code.isEmpty()) assertThat(body.getValue()).doesNotContain(code);
+  }
+
   @Test void missingOrMalformedResultsDoNotInventSeverity() {
     assertThat(NotificationService.resultSeverities(new ObjectMapper(), null)).isEmpty();
     assertThat(NotificationService.resultSeverities(new ObjectMapper(), "not-json")).isEmpty();

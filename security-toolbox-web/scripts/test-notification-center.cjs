@@ -9,6 +9,23 @@ const {
   formatServiceExitCode, describeServiceExit,
 } = require("../electron/notification-center.cjs");
 
+const { notificationToolLabel, notificationText } = require("../electron/notification-presentation.cjs");
+for (const code of ["http_headers", "HTTP_HEADERS", "tcp_ports", "nmap_service_scan", "nuclei_scan", "dir_scan", "fscan_scan"]) {
+  assert.match(notificationToolLabel(code), /[\u3400-\u9fff]/);
+  assert.ok(!notificationToolLabel(code).toLowerCase().includes(code.toLowerCase()));
+}
+for (const code of ["future_probe", "customScanner", "__proto__", "constructor", ""]) {
+  assert.equal(notificationToolLabel(code), "安全检查");
+}
+assert.equal(notificationText("http_headers · 任务 #4437：本地队列已满"), "HTTP 安全响应头检查 · 任务 #4437：本地队列已满");
+assert.equal(notificationText("任务「customScanner」已中断；计划 #5（future-probe）：失败"), "任务「安全检查」已中断；计划 #5（安全检查）：失败");
+assert.equal(notificationText("__proto__ · 任务 #5：失败"), "安全检查 · 任务 #5：失败");
+assert.equal(notificationText('已跳过 2 个步骤（含受影响的后继步骤）：customScanner、http_headers。'),
+  '已跳过 2 个步骤（含受影响的后继步骤）：安全检查、HTTP 安全响应头检查。');
+assert.equal(notificationText('customScanner'), '安全检查');
+const readableBody = "HTTP 安全响应头检查 · 任务 #4437：结果已保存";
+assert.equal(notificationText(notificationText(readableBody)), readableBody);
+
 assert.equal(formatServiceExitCode(4294967295), "-1 / 4294967295（0xFFFFFFFF）");
 assert.equal(formatServiceExitCode(-1), "-1 / 4294967295（0xFFFFFFFF）", "signed -1 must keep its hex");
 assert.equal(formatServiceExitCode(1), "1（0x00000001）");
@@ -96,6 +113,26 @@ assert.equal(center.show({ ...notice, eventKey: "retry" }).delivered, true);
 assert.equal(center.show(notice).delivered, true, "bounded cache evicts the oldest key");
 instances.at(-1).emit("failed");
 assert.equal(center.show(notice).delivered, true, "native delivery failure must allow a retry");
+
+// Direct IPC from an older renderer must be safe even without frontend formatting.
+const legacyCalls = [], legacyInstances = [];
+class LegacyNotification extends MockNotification {
+  constructor(options) { super(options); legacyInstances.push(this); }
+}
+const legacyCenter = createNotificationCenter({ Notification: LegacyNotification, getSettings: () => defaults, getWindow: () => ({
+  ...window, webContents:{...window.webContents,send:(...args)=>legacyCalls.push(args)},
+}) });
+const legacy = {...notice,eventKey:'task:4437:http_headers:REJECTED',outcome:'error',
+  title:'future_probe 执行失败',body:'http_headers · 任务 #4437：本地队列已满',route:'/tasks?taskId=4437&tool=http_headers'};
+assert.equal(legacyCenter.show(legacy).delivered, true);
+assert.equal(legacyInstances[0].options.title, '安全检查 执行失败');
+assert.equal(legacyInstances[0].options.body, 'HTTP 安全响应头检查 · 任务 #4437：本地队列已满');
+assert.equal(legacyCenter.show(legacy).reason, 'duplicate', 'presentation must not change deduplication keys');
+legacyInstances[0].emit('click');
+assert.deepEqual(legacyCalls, [['toolbox:notification-click',legacy.route]], 'route must retain private tool protocol fields');
+assert.match(legacy.body, /^http_headers/, 'the raw cached payload is not mutated');
+legacyCenter.show({...legacy,eventKey:'task:4438:customScanner:FAILED',body:'customScanner · 任务 #4438：执行失败'});
+assert.equal(legacyInstances[1].options.body, '安全检查 · 任务 #4438：执行失败');
 
 let quitting = false;
 const serviceNotices = [];

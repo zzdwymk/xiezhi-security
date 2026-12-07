@@ -66,8 +66,8 @@ public class NotificationService {
     notification.setAdminOnly(adminOnly);
     notification.setCategory(truncate(category, 40));
     notification.setOutcome(truncate(outcome, 20));
-    notification.setTitle(truncate(title, 180));
-    notification.setBody(truncate(body, 2000));
+    notification.setTitle(truncate(NotificationText.text(title), 180));
+    notification.setBody(truncate(NotificationText.text(body), 2000));
     notification.setRoute(truncate(route, 500));
     notification.setSeverities(String.join(",", normalizeSeverities(severities)));
     Runnable persist = () -> persist(notification);
@@ -134,7 +134,7 @@ public class NotificationService {
 
   private static Item item(SystemNotification value) {
     return new Item(value.getId(), value.getEventKey(), value.getCategory(), value.getOutcome(),
-        value.getTitle(), value.getBody(), value.getRoute(),
+        NotificationText.text(value.getTitle()), NotificationText.text(value.getBody()), value.getRoute(),
         value.getSeverities().isBlank() ? List.of() : Arrays.asList(value.getSeverities().split(",")),
         value.getCreatedAt());
   }
