@@ -40,15 +40,18 @@ class WorkflowTaskDependencySchedulerTests {
   }
 
   @Test
-  void terminalEventsOnlyWakeTheIndependentDispatcher() throws Exception {
+  void terminalEventsReevaluateDependentsButNeverRunTheFinishedTask() throws Exception {
+    // The listener must run synchronously (no @Async) and re-drain the dependency
+    // graph so dependents are re-evaluated; it must never re-execute the task that
+    // just terminated (a failed-prerequisite successor has to stay SKIPPED).
     assertThat(
             WorkflowTaskDependencyScheduler.class
                 .getDeclaredMethod("onTerminal", TaskTerminalEvent.class)
                 .isAnnotationPresent(Async.class))
         .isFalse();
     scheduler.onTerminal(new TaskTerminalEvent(42L));
-    verify(execution).executeAsync(42L);
-    verify(tasks, never()).findAllByStatusOrderByCreatedAtAsc(anyString());
+    verify(tasks).findAllByStatusOrderByCreatedAtAsc("BLOCKED");
+    verify(execution, never()).executeAsync(42L);
   }
   private final WorkflowTaskDependencyScheduler scheduler =
       new WorkflowTaskDependencyScheduler(

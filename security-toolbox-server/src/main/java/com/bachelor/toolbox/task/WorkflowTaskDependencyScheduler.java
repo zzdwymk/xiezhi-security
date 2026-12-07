@@ -107,9 +107,12 @@ public class WorkflowTaskDependencyScheduler {
 
   @EventListener
   public void onTerminal(TaskTerminalEvent event) {
-    // The dispatcher coalesces dependency work; do not put one async job per
-    // completed task into the shared, bounded Spring executor.
-    execution.executeAsync(event.taskId());
+    // A terminal event means "re-evaluate dependents", never "run the finished task
+    // again". Re-run the dependency drain synchronously on the completing thread
+    // instead of pushing a job per task into the shared, bounded Spring executor;
+    // drainBlockedTasks only activates BLOCKED dependents whose prerequisites
+    // succeeded and leaves a failed-prerequisite successor SKIPPED.
+    drainBlockedTasks();
   }
 
   @EventListener(ApplicationReadyEvent.class)
