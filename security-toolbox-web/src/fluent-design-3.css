@@ -461,19 +461,104 @@ html .el-button.el-button--danger.is-plain:not(.is-disabled):not(:disabled):acti
 }
 
 /* =================================================================
-   Checkbox and radio - Fluent 3 control styling
+   Selection controls - keep checkbox and radio semantics distinct
    ================================================================= */
-.desktop-v2-app-frame .el-checkbox__inner,
-.desktop-v2-app-frame .el-radio__inner {
+.desktop-v2-app-frame .el-checkbox__inner {
   border-radius: var(--fluent3-list-item-radius);
   transition:
     border-color var(--fluent-fast),
     background-color var(--fluent-fast);
 }
-.desktop-v2-app-frame .el-checkbox__input.is-checked .el-checkbox__inner,
-.desktop-v2-app-frame .el-radio__input.is-checked .el-radio__inner {
+.desktop-v2-app-frame .el-checkbox__input.is-checked .el-checkbox__inner {
   background: var(--app-accent);
   border-color: var(--app-accent);
+}
+
+/* Fluent Radio: 16px circular ring with a brand-colored 10px center, not a
+   filled checkbox with a white dot. Include dialogs teleported outside the
+   app frame, and outrank late-loaded Element Plus component styles. */
+:is(.desktop-v2-app-frame, .app-dialog) .el-radio .el-radio__input .el-radio__inner {
+  width: 16px;
+  height: 16px;
+  border-radius: var(--fluent-radius-circular);
+  background: transparent;
+  border-color: var(--fluent-radio-stroke, var(--app-muted));
+  color: var(--fluent-radio-stroke, var(--app-muted));
+  transition:
+    border-color var(--fluent-fast),
+    color var(--fluent-fast);
+}
+
+:is(.desktop-v2-app-frame, .app-dialog) .el-radio .el-radio__inner::after {
+  width: 16px;
+  height: 16px;
+  border-radius: var(--fluent-radius-circular);
+  background: currentColor;
+  transform: translate(-50%, -50%) scale(0);
+}
+
+:is(.desktop-v2-app-frame, .app-dialog) .el-radio:not(.is-disabled):hover .el-radio__inner {
+  border-color: var(--fluent-radio-hover, var(--app-text));
+}
+
+:is(.desktop-v2-app-frame, .app-dialog) .el-radio:not(.is-disabled) .el-radio__input.is-checked .el-radio__inner {
+  background: transparent;
+  border-color: var(--fluent-radio-brand, var(--app-accent));
+  color: var(--fluent-radio-brand, var(--app-accent));
+}
+
+:is(.desktop-v2-app-frame, .app-dialog) .el-radio:not(.is-disabled):hover .el-radio__input.is-checked .el-radio__inner {
+  border-color: var(--fluent-radio-brand-hover, var(--app-accent-dark));
+  color: var(--fluent-radio-brand-hover, var(--app-accent-dark));
+}
+
+/* Scaling the full-size dot avoids pixel rounding at 125% Windows DPI. */
+:is(.desktop-v2-app-frame, .app-dialog) .el-radio .el-radio__input.is-checked .el-radio__inner::after {
+  background: currentColor;
+  transform: translate(-50%, -50%) scale(0.625);
+}
+
+:is(.desktop-v2-app-frame, .app-dialog) .el-radio:not(.is-disabled) .el-radio__label {
+  color: var(--app-muted);
+}
+
+:is(.desktop-v2-app-frame, .app-dialog) .el-radio:not(.is-disabled):hover .el-radio__label,
+:is(.desktop-v2-app-frame, .app-dialog) .el-radio:not(.is-disabled) .el-radio__input.is-checked + .el-radio__label {
+  color: var(--app-text);
+}
+
+:is(.desktop-v2-app-frame, .app-dialog) .el-radio .el-radio__input.is-disabled .el-radio__inner {
+  background: transparent;
+  border-color: var(--fluent-radio-disabled, var(--el-disabled-border-color));
+  color: var(--fluent-radio-disabled, var(--el-disabled-text-color));
+}
+
+:is(.desktop-v2-app-frame, .app-dialog) .el-radio .el-radio__input.is-disabled + .el-radio__label {
+  color: var(--fluent-radio-disabled, var(--el-disabled-text-color));
+}
+
+/* One keyboard-only focus outline around the complete clickable option. */
+:is(.desktop-v2-app-frame, .app-dialog) .el-radio:has(.el-radio__original:focus-visible) {
+  outline: var(--fluent-stroke-thick) solid var(--app-text);
+  outline-offset: 2px;
+}
+
+:is(.desktop-v2-app-frame, .app-dialog) .el-radio .el-radio__original:focus-visible + .el-radio__inner {
+  outline: none;
+}
+
+@media (forced-colors: active) {
+  :is(.desktop-v2-app-frame, .app-dialog) .el-radio {
+    --fluent-radio-stroke: CanvasText;
+    --fluent-radio-hover: CanvasText;
+    --fluent-radio-brand: Highlight;
+    --fluent-radio-brand-hover: Highlight;
+    --fluent-radio-disabled: GrayText;
+  }
+
+  :is(.desktop-v2-app-frame, .app-dialog) .el-radio .el-radio__inner {
+    forced-color-adjust: none;
+  }
 }
 
 /* =================================================================

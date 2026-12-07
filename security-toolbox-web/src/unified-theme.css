@@ -2394,12 +2394,18 @@ html
 }
 
 .app-dialog.el-dialog .el-form-item__label {
-  height: auto;
-  margin-bottom: 6px;
-  padding: 0;
   color: var(--app-text);
   font-size: var(--fluent-body1-size, 14px);
   font-weight: var(--fluent-weight-semibold, 600);
+}
+
+/* Only stacked labels use a short line and bottom gap. Horizontal labels keep
+   Element Plus' size-aware control-height line box, including the first line
+   of a textarea; applying stacked geometry to them shifts the text upward. */
+.app-dialog.el-dialog .el-form-item--label-top .el-form-item__label {
+  height: auto;
+  margin-bottom: 6px;
+  padding: 0;
   line-height: 1.4;
 }
 
@@ -2646,8 +2652,7 @@ html .desktop-v2-native-frame .vuln-workbench {
    do not reintroduce a stronger border-strong stroke here. */
 
 .desktop-v2-shell .el-switch.is-checked .el-switch__core,
-.desktop-v2-shell .el-checkbox__input.is-checked .el-checkbox__inner,
-.desktop-v2-shell .el-radio__input.is-checked .el-radio__inner {
+.desktop-v2-shell .el-checkbox__input.is-checked .el-checkbox__inner {
   border-color: var(--app-accent);
   background: var(--app-accent);
 }
