@@ -42,12 +42,18 @@ import { createTaskDetailLoader, isTerminalTaskStatus, mergeTaskDetailSnapshot, 
 const copilot = useCopilotStore();
 const router = useRouter();
 const route = useRoute();
+const taskFilter = computed(() => {
+  const raw = route.query.taskId;
+  if (typeof raw !== "string" || !/^[1-9]\d*$/.test(raw)) return undefined;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) ? value : undefined;
+});
 const auth = useAuthStore();
 const canReadTraffic = computed(() => auth.user?.role === "ADMIN");
 const recordSource = computed({
-  get: () => canReadTraffic.value && route.query.source === "traffic" ? "traffic" : "project",
+  get: () => canReadTraffic.value && route.query.source === "traffic" && taskFilter.value === undefined ? "traffic" : "project",
   set: (source: string) => { void router.replace({ query: {
-    ...route.query, source: source === "traffic" ? "traffic" : undefined, scanId: undefined,
+    ...route.query, source: source === "traffic" ? "traffic" : undefined, scanId: undefined, taskId: undefined,
   } }); },
 });
 
@@ -86,6 +92,38 @@ interface TaskRow {
 }
 
 const rows = ref<TaskRow[]>([]);
+const focusedTask = ref<TaskRow>();
+const focusedTaskLoading = ref(false);
+const focusedTaskError = ref("");
+let tasksLoaded = false;
+async function fetchTaskSnapshot(id: number): Promise<TaskRow> {
+  const { data } = await endpoints.task(id);
+  return { ...data, progress: data.progress ?? (data.status === "SUCCESS" ? 100 : 0) };
+}
+// The global list is capped at 1,000 recent tasks. Load an older selected task
+// separately so closing its detail dialog cannot cancel the list's exact filter.
+const focusedTaskLoader = createTaskDetailLoader<TaskRow>({
+  fetch: fetchTaskSnapshot,
+  apply: task => {
+    if (taskFilter.value !== task.id) return;
+    focusedTask.value = mergeTaskDetailSnapshot(focusedTask.value, task);
+  },
+  loading: value => { focusedTaskLoading.value = value; },
+  error: error => {
+    focusedTaskError.value = error ? toErrorMessage(error, "无法读取指定任务，请确认任务存在且你有访问权限。") : "";
+    if (error) focusedTask.value = undefined;
+  },
+});
+function loadFocusedTask() {
+  const taskId = taskFilter.value;
+  if (taskId !== undefined && !rows.value.some(row => row.id === taskId)) {
+    void focusedTaskLoader.load(taskId);
+  } else {
+    focusedTaskLoader.invalidate();
+    focusedTask.value = undefined;
+    focusedTaskError.value = "";
+  }
+}
 const statusFilter = ref<string>("");
 const statusOptions = [
   { value: "PENDING", label: "待执行" },
@@ -118,6 +156,7 @@ const filterTools = computed(() => {
   rows.value.forEach((task) => {
     if (task.toolCode) set.add(task.toolCode);
   });
+  if (focusedTask.value?.toolCode) set.add(focusedTask.value.toolCode);
   return Array.from(set)
     .sort()
     .map((code) => ({
@@ -126,15 +165,20 @@ const filterTools = computed(() => {
     }));
 });
 const filteredTasks = computed(() => {
+  const selectedId = taskFilter.value;
+  const selectedTask = selectedId === undefined ? undefined
+    : rows.value.find(task => task.id === selectedId)
+      || (focusedTask.value?.id === selectedId ? focusedTask.value : undefined);
+  const sourceRows = selectedId === undefined ? rows.value : selectedTask ? [selectedTask] : [];
   if (!statusFilter.value
       && !toolFilter.value
       && !projectFilter.value
       && !targetFilter.value
       && !dateRange.value
       && !idKeyword.value.trim()) {
-    return rows.value;
+    return sourceRows;
   }
-  return rows.value.filter((task) => {
+  return sourceRows.filter((task) => {
     if (statusFilter.value && task.status !== statusFilter.value) return false;
     if (toolFilter.value && task.toolCode !== toolFilter.value) return false;
     if (
@@ -178,6 +222,7 @@ watch(
 );
 const hasActiveFilter = computed(
   () =>
+    taskFilter.value !== undefined ||
     Boolean(statusFilter.value) ||
     Boolean(toolFilter.value) ||
     Boolean(projectFilter.value) ||
@@ -185,14 +230,30 @@ const hasActiveFilter = computed(
     Boolean(dateRange.value) ||
     Boolean(idKeyword.value.trim()),
 );
-function clearAllFilters() {
+function resetTaskFilterValues() {
   statusFilter.value = "";
   toolFilter.value = "";
   projectFilter.value = "";
   targetFilter.value = "";
   dateRange.value = null;
   idKeyword.value = "";
+  page.value = 1;
 }
+function clearTaskFilter() {
+  void router.replace({ query: { ...route.query, taskId: undefined } });
+}
+function clearAllFilters() {
+  resetTaskFilterValues();
+  if (taskFilter.value !== undefined) clearTaskFilter();
+}
+watch(taskFilter, (taskId) => {
+  focusedTaskLoader.invalidate();
+  focusedTask.value = undefined;
+  focusedTaskError.value = "";
+  page.value = 1;
+  if (taskId !== undefined) resetTaskFilterValues();
+  if (tasksLoaded) loadFocusedTask();
+}, { immediate: true });
 const controlStatus = ref<TaskControlStatus>();
 /** 流量检测来源的动作放在页面级工具条里，状态由本页持有并透传给记录组件。 */
 const trafficEngine = ref("");
@@ -230,15 +291,14 @@ const detailVisible = ref(false);
 const detailLoading = ref(false);
 const detailLoadError = ref("");
 const detailLoader = createTaskDetailLoader<TaskRow>({
-  fetch: async id => {
-    const { data } = await endpoints.task(id);
-    return { ...data, progress: data.progress ?? (data.status === "SUCCESS" ? 100 : 0) };
-  },
+  fetch: fetchTaskSnapshot,
   apply: task => {
     if (!detailVisible.value || detail.value?.id !== task.id) return;
     detail.value = mergeTaskDetailSnapshot(detail.value, task);
     const index = rows.value.findIndex(row => row.id === task.id);
     if (index >= 0) rows.value[index] = mergeTaskDetailSnapshot(rows.value[index], task);
+    if (focusedTask.value?.id === task.id)
+      focusedTask.value = mergeTaskDetailSnapshot(focusedTask.value, task);
     void nextTick(() => {
       if (logOutput.value) logOutput.value.scrollTop = logOutput.value.scrollHeight;
     });
@@ -345,7 +405,8 @@ const setLogOutput = (el: HTMLTextAreaElement | null) => {
 
 function applyTaskEvent(event: TaskProgressEvent) {
   if (!Number(event.taskId)) return;
-  const row = rows.value.find((item) => item.id === Number(event.taskId));
+  const row = rows.value.find((item) => item.id === Number(event.taskId))
+    || (focusedTask.value?.id === Number(event.taskId) ? focusedTask.value : undefined);
   if (!row) {
     void load();
     return;
@@ -406,6 +467,8 @@ async function load() {
         progress: task.progress ?? (task.status === "SUCCESS" ? 100 : 0),
       }))
     : [];
+  tasksLoaded = true;
+  loadFocusedTask();
   taskbarProgress.syncTasks(rows.value);
   if (detail.value) {
     const refreshed = rows.value.find((row) => row.id === detail.value?.id);
@@ -1205,8 +1268,8 @@ function notificationScheduleRowClass({ row }: { row: ScanSchedule }) {
   return row.id === Number(route.query.scheduleId) ? "notification-schedule-row" : "";
 }
 function openNotificationTask() {
-  const taskId = Number(route.query.taskId);
-  if (Number.isSafeInteger(taskId) && taskId > 0) {
+  const taskId = taskFilter.value;
+  if (taskId !== undefined) {
     scheduleVisible.value = false;
     const task = rows.value.find(row => row.id === taskId);
     showDetail(task || { id: taskId, projectId: 0, targetId: 0, toolCode: "", status: "", progress: 0, createdAt: "" });
@@ -1221,7 +1284,7 @@ function openNotificationTask() {
     });
   }
 }
-watch(() => [route.query.taskId, route.query.scheduleId, route.query._notice], openNotificationTask);
+watch([() => taskFilter.value, () => route.query.scheduleId, () => route.query._notice], openNotificationTask);
 
 onMounted(() => {
   void load().then(openNotificationTask);
@@ -1231,6 +1294,7 @@ onMounted(() => {
 });
 onUnmounted(() => {
   detailLoader.invalidate();
+  focusedTaskLoader.invalidate();
   if (timer) window.clearInterval(timer);
   stopTaskFeed?.();
 });
@@ -1364,14 +1428,18 @@ onUnmounted(() => {
           aria-label="按任务ID或工具搜索"
         />
       </div>
-      <el-button
-        v-if="hasActiveFilter"
-        class="task-filter-clear"
-        link
-        type="primary"
-        @click="clearAllFilters"
-        >清除筛选</el-button
-      >
+      <div v-if="hasActiveFilter" class="task-filter-summary">
+        <el-tag v-if="taskFilter !== undefined" closable @close="clearTaskFilter" aria-label="当前任务筛选">
+          任务 #{{ taskFilter }}
+        </el-tag>
+        <el-button
+          class="task-filter-clear"
+          link
+          type="primary"
+          @click="clearAllFilters"
+          >清除筛选</el-button
+        >
+      </div>
     </div>
     <div
       v-if="controlStatus"
@@ -1388,8 +1456,8 @@ onUnmounted(() => {
       <span
         ><small>等待队列</small
         ><strong
-          >{{ controlStatus.pendingTasks }} /
-          {{ controlStatus.queueCapacity }}</strong
+          >{{ controlStatus.pendingTasks }}<template v-if="controlStatus.queueCapacity > 0"> /
+          {{ controlStatus.queueCapacity }}</template><template v-else> 个</template></strong
         ></span
       >
       <span
@@ -1404,12 +1472,18 @@ onUnmounted(() => {
       >
     </div>
     <OfflineState
-      v-if="offline || !rows.length"
+      v-if="taskFilter === undefined && (offline || !rows.length)"
       class="task-list-empty"
       title="暂无任务"
       :description="
         offline ? '无法连接后端服务。' : '在检测计划中提交步骤后会创建任务。'
       "
+    />
+    <OfflineState
+      v-else-if="!filteredTasks.length"
+      class="task-list-empty"
+      :title="focusedTaskLoading ? '正在读取任务' : '没有符合筛选条件的任务'"
+      :description="focusedTaskLoading ? '正在获取指定任务，请稍候。' : focusedTaskError || '请调整筛选条件，或清除任务定位后查看其他任务。'"
     />
     <el-table v-else :data="pagedRows" class="task-list-table">
       <el-table-column prop="id" label="ID" width="55" />
@@ -2318,7 +2392,14 @@ onUnmounted(() => {
   flex: 1 1 150px;
   min-width: 0;
 }
+.task-filter-summary {
+  display: flex;
+  grid-column: 1 / -1;
+  align-items: center;
+  gap: 10px;
+}
 .task-filter-clear {
+  margin-left: auto;
   flex: none;
   justify-self: end;
   white-space: nowrap;

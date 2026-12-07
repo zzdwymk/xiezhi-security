@@ -1416,12 +1416,12 @@ async function loadProjectReportSummary(showError = false) {
 }
 
 const BATCH_TOOL_OPTIONS = [
-  { value: "tcp_ports", label: "端口探测（tcp_ports）" },
-  { value: "nmap_service_scan", label: "服务识别（nmap_service_scan）" },
-  { value: "dir_scan", label: "目录扫描（dir_scan）" },
-  { value: "http_headers", label: "响应头检查（http_headers）" },
-  { value: "nuclei_scan", label: "漏洞扫描（nuclei_scan）" },
-  { value: "fscan_scan", label: "综合扫描（fscan_scan）" },
+  { value: "tcp_ports", label: "端口探测" },
+  { value: "nmap_service_scan", label: "服务识别" },
+  { value: "dir_scan", label: "目录扫描" },
+  { value: "http_headers", label: "响应头检查" },
+  { value: "nuclei_scan", label: "漏洞扫描" },
+  { value: "fscan_scan", label: "综合扫描" },
 ];
 const batchTaskVisible = ref(false);
 const batchTaskSubmitting = ref(false);
@@ -6602,7 +6602,7 @@ onUnmounted(() => {
                   class="row-action"
                   size="small"
                   :icon="Share"
-                  @click="router.push('/tasks')"
+                  @click="router.push({ path: '/tasks', query: { taskId: String(scope.row.id) } })"
                   >任务中心</el-button
                 >
               </div>
