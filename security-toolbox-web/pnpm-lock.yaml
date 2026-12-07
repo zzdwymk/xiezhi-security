@@ -11,9 +11,6 @@ importers:
       adm-zip:
         specifier: ^0.6.0
         version: 0.6.1
-      playwright:
-        specifier: ^1.65.0
-        version: 1.65.0
     devDependencies:
       '@fluentui/svg-icons':
         specifier: ^1.1.334
@@ -45,6 +42,9 @@ importers:
       pinia:
         specifier: ^2.3.0
         version: 2.3.1(typescript@5.7.3)(vue@3.5.43(typescript@5.7.3))
+      playwright:
+        specifier: ^1.65.0
+        version: 1.65.0
       playwright-core:
         specifier: ^1.54.2
         version: 1.64.0
