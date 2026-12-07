@@ -25,7 +25,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.scheduling.annotation.Async;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -55,18 +54,6 @@ public class TaskExecutionService {
   private static final int ERROR_MESSAGE_MAX_LENGTH = 2000;
   private static final String AUTHORIZATION_CHANGED_MESSAGE = "任务授权状态已变更，请重新确认授权后再试";
   private static final String ZOMBIE_REAPED_MESSAGE = "任务进程已退出，检测到长时间无进度，已自动终止";
-  /** 长期排队却从未开始的任务被判为遗留，用这条说明为什么没有执行。 */
-  private static final String ABANDONED_PENDING_MESSAGE =
-      "任务长期处于排队状态且未开始执行，已自动取消；如仍需要请重新提交";
-  /**
-   * How long a PENDING row may sit untouched before it is treated as abandoned.
-   *
-   * <p>正常排队任务会在入队时写入 {@code queueStartedAt}，并在秒级被调度；给足 30 分钟是为了
-   * 容纳并发槽位被长任务占满的真实等待，避免误杀仍在合理排队中的任务。
-   */
-  @org.springframework.beans.factory.annotation.Value(
-      "${toolbox.task.abandoned-pending-ms:1800000}")
-  private long abandonedPendingMs = 1_800_000L;
 
   /** How often the zombie-reaper sweep runs. */
   private final long zombieReapIntervalMs;
@@ -232,48 +219,6 @@ public class TaskExecutionService {
     if (reaped > 0) {
       log.warn("已回收 {} 个僵尸运行任务（进程退出但未写终态）", reaped);
     }
-    reapAbandonedPendingTasks(now);
-  }
-
-  /**
-   * Reaps PENDING rows that were queued so long ago that nothing is going to pick them up.
-   *
-   * <p>上面只扫 RUNNING：进程在任务排队期间退出、或任务创建后从未被调度时，行会永远停在
-   * PENDING（{@code startedAt} 与 {@code queueStartedAt} 都为 null，日志为空）。这类僵尸不
-   * 会自行消失，只会持续占用并发槽位并让 {@code pendingTasks} 计数永不归零——实测中就有三个
-   * 任务这样挂了三天。判据是「从未开始 + 排队时间已远超合理等待」，正在正常排队的任务
-   * （有 queueStartedAt 且时间很近）不会被误伤。
-   */
-  void reapAbandonedPendingTasks(Instant now) {
-    List<SecurityTask> pending = taskRepository.findAllByStatusOrderByCreatedAtAsc("PENDING");
-    int reaped = 0;
-    for (SecurityTask task : pending) {
-      if (executionControl.hasActiveWorker(task.getId())) {
-        continue;
-      }
-      // 真正在排队中的任务会写入 queueStartedAt；从未写入说明它根本没进过调度。
-      Instant queuedAt = task.getQueueStartedAt() == null ? task.getCreatedAt() : task.getQueueStartedAt();
-      if (queuedAt == null || now.isBefore(queuedAt.plusMillis(abandonedPendingMs))) {
-        continue;
-      }
-      try {
-        task.setStatus("CANCELLED");
-        task.setTerminationReason("ABANDONED_PENDING");
-        task.setErrorMessage(ABANDONED_PENDING_MESSAGE);
-        task.setProgressMessage(ABANDONED_PENDING_MESSAGE);
-        task.setProgressUpdatedAt(now);
-        task.setFinishedAt(now);
-        appendLog(task, ABANDONED_PENDING_MESSAGE);
-        taskRepository.save(task);
-        progressEvents.publish(task, ABANDONED_PENDING_MESSAGE);
-        reaped++;
-      } catch (Exception exception) {
-        log.warn("回收遗留排队任务失败，taskId={}，toolCode={}", task.getId(), task.getToolCode(), exception);
-      }
-    }
-    if (reaped > 0) {
-      log.warn("已回收 {} 个长期未开始的排队任务（占用并发槽位且无人调度）", reaped);
-    }
   }
 
   private void reapZombie(SecurityTask task, Instant now) {
@@ -301,20 +246,46 @@ public class TaskExecutionService {
         saved.getAuthorizationSnapshotHash());
   }
 
-  @Async
+  /** Wake the durable queue, never submit a tool to the shared Spring async pool. */
   public void executeAsync(Long taskId) {
-    operationGate.withMutation(() -> executeWithSystemAccess(taskId));
+    try {
+      eventPublisher.publishEvent(new TaskQueuedEvent(taskId));
+    } catch (RuntimeException wakeFailure) {
+      // The row is already committed. Periodic dispatch can recover a missed hint.
+      log.warn("任务已保存，等待调度恢复，taskId={}", taskId, wakeFailure);
+    }
   }
 
-  private void executeWithSystemAccess(Long taskId) {
+  /** Synchronous worker entry; callers creating tasks must use executeAsync. */
+  public void executeNow(Long taskId) {
+    executeWorker(taskId, null, null);
+  }
+
+  void executeQueuedTask(Long taskId, String claimKey, TaskExecutionControlService.Permit permit) {
+    executeWorker(taskId, claimKey, permit);
+  }
+
+  private void executeWorker(Long taskId, String claimKey, TaskExecutionControlService.Permit permit) {
+    // Register before reading state so cancellation cannot clear a live worker's marker.
+    executionControl.registerWorker(taskId, Thread.currentThread());
+    try (TaskExecutionControlService.Permit ignored = permit) {
+      operationGate.withMutation(() -> executeWithSystemAccess(taskId, claimKey, permit));
+    } finally {
+      executionControl.clear(taskId);
+      Thread.interrupted();
+    }
+  }
+
+  private void executeWithSystemAccess(
+      Long taskId, String claimKey, TaskExecutionControlService.Permit permit) {
     if (authorization == null) {
-      executeUnderGate(taskId);
+      executeUnderGate(taskId, claimKey, permit);
       return;
     }
     try {
       authorization.callWithSystemAccess(
           () -> {
-            executeUnderGate(taskId);
+            executeUnderGate(taskId, claimKey, permit);
             return null;
           });
     } catch (RuntimeException exception) {
@@ -324,18 +295,28 @@ public class TaskExecutionService {
     }
   }
 
-  private void executeUnderGate(Long taskId) {
+  private void executeUnderGate(
+      Long taskId, String claimKey, TaskExecutionControlService.Permit permit) {
     SecurityTask task =
         taskRepository.findById(taskId).orElseThrow(() -> new ApiException("任务不存在"));
-    if (!"PENDING".equals(task.getStatus()) || executionControl.isCancellationRequested(taskId)) {
-      return;
-    }
+    boolean ownsTask = claimKey == null
+        ? "PENDING".equals(task.getStatus())
+        : "RUNNING".equals(task.getStatus()) && Objects.equals(claimKey, task.getQueueClaimKey());
+    if (!ownsTask || executionControl.isCancellationRequested(taskId)) return;
 
-    try (TaskExecutionControlService.Permit ignored =
-        executionControl.acquire(taskId, task.getTargetId())) {
-      executionControl.registerWorker(taskId, Thread.currentThread());
-      initializeRunningTask(task);
+    try (TaskExecutionControlService.Permit ignored = permit == null
+        ? executionControl.acquire(taskId, task.getTargetId()) : permit) {
+      if (executionControl.isCancellationRequested(taskId)) return;
+      if (claimKey == null) {
+        initializeRunningTask(task);
+      } else {
+        // The dispatcher already initialized RUNNING atomically. Do not save a
+        // detached initialization snapshot over a concurrent cancellation.
+        appendLog(task, "任务已启动，正在加载授权目标和工具配置…");
+        progressEvents.publish(task, "任务已启动，正在加载授权目标和工具配置…");
+      }
       try {
+        if (executionControl.isCancellationRequested(taskId)) throw new TaskCancelledException();
         executeTask(taskId, task);
       } catch (TaskCancelledException ignoredException) {
         markCancelled(taskId, task);
@@ -354,15 +335,13 @@ public class TaskExecutionService {
             markCancelled(taskId, terminalTask);
           }
         }
+        terminalTask.setQueueClaimKey(null);
         terminalTask.setFinishedAt(Instant.now());
         taskRepository.save(terminalTask);
         if (taskNotifications != null) taskNotifications.publish(terminalTask);
         progressEvents.publish(terminalTask, null);
         eventPublisher.publishEvent(new TaskTerminalEvent(terminalTask.getId()));
       }
-    } finally {
-      executionControl.clear(taskId);
-      Thread.interrupted();
     }
   }
 

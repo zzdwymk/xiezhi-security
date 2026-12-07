@@ -1,6 +1,5 @@
 package com.bachelor.toolbox.task;
 
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 /** Provides a read-only, user-facing view of task concurrency limits. */
@@ -12,11 +11,11 @@ public class TaskControlStatusService {
 
   public TaskControlStatusService(
       SecurityTaskRepository tasks,
-      TaskExecutionControlService control,
-      @Value("${spring.task.execution.pool.queue-capacity:50}") int queueCapacity) {
+      TaskExecutionControlService control) {
     this.tasks = tasks;
     this.control = control;
-    this.queueCapacity = Math.max(0, queueCapacity);
+    // 0 means a persistent waiting queue, not a fixed-size in-memory task pool.
+    this.queueCapacity = 0;
   }
 
   public TaskControlStatus snapshot() {

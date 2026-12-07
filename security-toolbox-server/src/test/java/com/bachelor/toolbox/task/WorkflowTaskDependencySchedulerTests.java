@@ -40,12 +40,15 @@ class WorkflowTaskDependencySchedulerTests {
   }
 
   @Test
-  void consumesTerminalEventsOutsideThePublishingTransaction() throws Exception {
+  void terminalEventsOnlyWakeTheIndependentDispatcher() throws Exception {
     assertThat(
             WorkflowTaskDependencyScheduler.class
                 .getDeclaredMethod("onTerminal", TaskTerminalEvent.class)
                 .isAnnotationPresent(Async.class))
-        .isTrue();
+        .isFalse();
+    scheduler.onTerminal(new TaskTerminalEvent(42L));
+    verify(execution).executeAsync(42L);
+    verify(tasks, never()).findAllByStatusOrderByCreatedAtAsc(anyString());
   }
   private final WorkflowTaskDependencyScheduler scheduler =
       new WorkflowTaskDependencyScheduler(

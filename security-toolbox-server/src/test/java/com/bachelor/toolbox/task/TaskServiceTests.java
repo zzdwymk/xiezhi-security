@@ -3,6 +3,7 @@ package com.bachelor.toolbox.task;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -144,7 +145,7 @@ class TaskServiceTests {
   }
 
   @Test
-  void retryMarksNewTaskRejectedWhenQueueIsFull() {
+  void retryStaysPersistedPendingWhenQueueWakeUpFails() {
     SecurityTask original = task("REJECTED");
     when(repository.findById(7L)).thenReturn(Optional.of(original));
     when(repository.save(any(SecurityTask.class)))
@@ -158,9 +159,16 @@ class TaskServiceTests {
         .when(executionService)
         .executeAsync(9L);
 
-    assertThrows(ApiException.class, () -> service.retry(7L));
+    SecurityTask retry = service.retry(7L);
 
-    assertEquals("REJECTED", findSavedRetry().getStatus());
+    assertEquals(9L, retry.getId());
+    assertEquals("PENDING", findSavedRetry().getStatus());
+    assertNull(retry.getErrorMessage());
+    assertEquals("等待本地执行资源", retry.getProgressMessage());
+    assertNotNull(retry.getQueueEnteredAt());
+    assertEquals("REJECTED", original.getStatus());
+    assertEquals("old failure", original.getErrorMessage());
+    verify(executionService, times(1)).executeAsync(9L);
   }
 
   @Test
@@ -552,11 +560,11 @@ class TaskServiceTests {
   private SecurityTask findSavedRetry() {
     org.mockito.ArgumentCaptor<SecurityTask> captor =
         org.mockito.ArgumentCaptor.forClass(SecurityTask.class);
-    verify(repository, times(2)).save(captor.capture());
-    SecurityTask retry = captor.getAllValues().get(1);
+    verify(repository, times(1)).save(captor.capture());
+    SecurityTask retry = captor.getValue();
     assertEquals(0, retry.getProgress());
     assertEquals(false, retry.getProgressDeterminate());
-    assertEquals("本地任务队列已满，请稍后重试", retry.getErrorMessage());
+    assertNull(retry.getErrorMessage());
     return retry;
   }
 

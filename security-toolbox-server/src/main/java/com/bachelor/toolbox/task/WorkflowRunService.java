@@ -27,13 +27,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentSkipListSet;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import org.springframework.context.event.EventListener;
-import org.springframework.scheduling.annotation.Async;
 import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 @Service
 public class WorkflowRunService {
@@ -44,6 +48,9 @@ public class WorkflowRunService {
     notifications = value;
   }
   private static final int RUN_HISTORY_LIMIT = 100;
+  private static final int TERMINAL_REFRESH_BATCH_SIZE = 256;
+  private final Set<Long> queuedTerminalTaskIds = new ConcurrentSkipListSet<>();
+  private final AtomicBoolean reconciliationRequested = new AtomicBoolean();
   private static final Set<String> TERMINAL_STATUSES =
       Set.of("SUCCESS", "FAILED", "TIMEOUT", "REJECTED", "CANCELLED", "SKIPPED");
   private static final Set<String> FAILED_STATUSES = Set.of("FAILED", "TIMEOUT", "REJECTED");
@@ -330,17 +337,59 @@ public class WorkflowRunService {
         "SUCCESS");
   }
 
+  /** Coalesce terminal hints; publishing a task event never consumes a shared async worker. */
   @EventListener
-  @Async
-  @Transactional(propagation = Propagation.REQUIRES_NEW)
   public void onTaskTerminal(TaskTerminalEvent event) {
-    tasks
-        .findById(event.taskId())
-        .map(SecurityTask::getWorkflowRunId)
-        .filter(Objects::nonNull)
-        .flatMap(runs::findByIdForUpdate)
-        .ifPresent(
-            run -> refresh(run, tasks.findAllByWorkflowRunIdOrderByCreatedAtAsc(run.getId())));
+    if (event != null && event.taskId() != null && event.taskId() > 0) {
+      queuedTerminalTaskIds.add(event.taskId());
+    }
+  }
+
+  /** Called by the independent dispatcher; a periodic full reconciliation recovers missed hints. */
+  @Transactional(propagation = Propagation.REQUIRES_NEW)
+  public void refreshQueuedRuns(boolean reconcileAll) {
+    List<Long> taskIds = new ArrayList<>();
+    for (Long taskId : queuedTerminalTaskIds) {
+      if (taskIds.size() >= TERMINAL_REFRESH_BATCH_SIZE) break;
+      if (queuedTerminalTaskIds.remove(taskId)) taskIds.add(taskId);
+    }
+    boolean retryReconciliation = reconciliationRequested.getAndSet(false);
+    boolean reconcile = reconcileAll || retryReconciliation;
+    if (taskIds.isEmpty() && !reconcile) return;
+
+    try {
+      if (TransactionSynchronizationManager.isActualTransactionActive()
+          && TransactionSynchronizationManager.isSynchronizationActive()) {
+        TransactionSynchronizationManager.registerSynchronization(
+            new TransactionSynchronization() {
+              @Override
+              public void afterCompletion(int status) {
+                // Commit can fail after this method returns. Retain the hints so the run's
+                // terminal state and after-commit notification are both retried together.
+                if (status != STATUS_COMMITTED) restoreRefreshHints(taskIds, reconcile);
+              }
+            });
+      }
+      Set<Long> runIds = new TreeSet<>();
+      if (!taskIds.isEmpty()) runIds.addAll(runs.findRunIdsForTaskIds(taskIds));
+      if (reconcile) runIds.addAll(runs.findActiveRunIds());
+      for (Long runId : runIds) {
+        runs.findByIdForUpdate(runId).ifPresent(run -> {
+          if (run.getClearedAt() == null && !isRunTerminal(run.getStatus())) {
+            refresh(run, tasks.findAllByWorkflowRunIdOrderByCreatedAtAsc(runId));
+          }
+        });
+      }
+    } catch (RuntimeException | Error failure) {
+      // Direct callers and failures before transaction synchronization must also retry.
+      restoreRefreshHints(taskIds, reconcile);
+      throw failure;
+    }
+  }
+
+  private void restoreRefreshHints(List<Long> taskIds, boolean reconcile) {
+    queuedTerminalTaskIds.addAll(taskIds);
+    if (reconcile) reconciliationRequested.set(true);
   }
 
   private AgentWorkflowSpecService.WorkflowSnapshot snapshot(

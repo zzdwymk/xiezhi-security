@@ -383,9 +383,11 @@ public class TaskService {
       } catch (ApiException ex) {
         items.add(ProjectBatchTaskResult.Item.failure(targetId, targetName, ex.getMessage()));
       } catch (Exception ex) {
+        org.slf4j.LoggerFactory.getLogger(TaskService.class).warn(
+            "批量任务创建异常，projectId={}，targetId={}", request.projectId(), targetId, ex);
         items.add(
             ProjectBatchTaskResult.Item.failure(
-                targetId, targetName, "任务创建失败：" + ex.getMessage()));
+                targetId, targetName, "任务创建失败，请稍后重试"));
       }
     }
     auditService.record(
@@ -876,6 +878,12 @@ public class TaskService {
 
   private SecurityTask saveTask(
       SecurityTask task, String auditAction, Long sourceTaskId, boolean execute) {
+    // Ordinary and per-target batch creation also need an atomic receipt:
+    // a periodic DB dispatcher must never see a row whose audit/create rolled back.
+    if (transactionManager != null && !TransactionSynchronizationManager.isActualTransactionActive()) {
+      var transaction = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+      return transaction.execute(status -> saveTask(task, auditAction, sourceTaskId, execute));
+    }
     SecurityTask saved = repository.save(task);
     String detail =
         sourceTaskId == null
@@ -937,16 +945,10 @@ public class TaskService {
     try {
       executionService.executeAsync(task.getId());
     } catch (RuntimeException ex) {
-      task.setStatus("REJECTED");
-      task.setProgressMessage("本地任务队列已满");
-      task.setProgressUpdatedAt(java.time.Instant.now());
-      task.setErrorMessage("本地任务队列已满，请稍后重试");
-      repository.save(task);
-      if (taskNotifications != null) taskNotifications.publish(task);
-      publishTerminalAfterCommit(task.getId());
-      if (propagateFailure) {
-        throw new ApiException("本地任务队列已满，请稍后重试");
-      }
+      // The committed row is the queue. A lost wake-up never rejects the task,
+      // and the periodic dispatcher will recover it without another create/retry.
+      org.slf4j.LoggerFactory.getLogger(TaskService.class).warn(
+          "任务已保存，等待调度恢复，taskId={}", task.getId(), ex);
     }
   }
 }

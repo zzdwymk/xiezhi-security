@@ -119,7 +119,7 @@ class TaskProjectRetrievalTests {
     }
     void execute() {
       new TaskExecutionService(tasks, findings, targets, projects, new SecurityToolRegistry(List.of(tool)),
-          audit, mapper, snapshots, control, progress, authorization).executeAsync(42L);
+          audit, mapper, snapshots, control, progress, authorization).executeNow(42L);
     }
   }
 }

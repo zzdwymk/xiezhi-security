@@ -2,10 +2,10 @@ package com.bachelor.toolbox.task;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.bachelor.toolbox.audit.AuditService;
@@ -20,13 +20,13 @@ import java.time.temporal.ChronoUnit;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * 长期停留在 PENDING 的任务必须被回收。
- *
- * <p>实测中三个任务在进程退出后一直停在 PENDING（startedAt/queueStartedAt 均为 null、
- * 日志为空），挂了三天仍在占用并发槽位，并让 pendingTasks 计数永不归零。回收器原来只扫
- * RUNNING，完全不覆盖这种情况。
+ * PENDING is durable waiting work, not an abandoned executor. The RUNNING heartbeat sweep must
+ * never scan or cancel it based on its creation/queue age, while genuine RUNNING zombies still
+ * receive their terminal state and live/recently active workers remain protected.
  */
 class TaskExecutionAbandonedPendingTests {
   private final SecurityTaskRepository taskRepository = mock(SecurityTaskRepository.class);
@@ -45,6 +45,7 @@ class TaskExecutionAbandonedPendingTests {
   @BeforeEach
   void setUp() {
     when(taskRepository.save(any(SecurityTask.class))).thenAnswer(inv -> inv.getArgument(0));
+    when(taskRepository.findAllByStatusOrderByCreatedAtAsc("RUNNING")).thenReturn(List.of());
     service =
         new TaskExecutionService(
             taskRepository,
@@ -66,76 +67,131 @@ class TaskExecutionAbandonedPendingTests {
     task.setToolCode("nmap_service_scan");
     task.setStatus("PENDING");
     task.setCreatedAt(createdAt);
+    task.setQueueEnteredAt(createdAt);
     task.setProgressMessage("等待本地执行资源");
     return task;
   }
 
-  @Test
-  void abandonedPendingTaskIsCancelled() {
-    Instant longAgo = Instant.now().minus(3, ChronoUnit.DAYS);
-    SecurityTask stuck = pending(41L, longAgo);
-    when(taskRepository.findAllByStatusOrderByCreatedAtAsc("PENDING")).thenReturn(List.of(stuck));
+  private void assertPendingUntouched(SecurityTask task) {
+    assertThat(task.getStatus()).isEqualTo("PENDING");
+    assertThat(task.getProgressMessage()).isEqualTo("等待本地执行资源");
+    assertThat(task.getProgress()).isZero();
+    assertThat(task.getTerminationReason()).isNull();
+    assertThat(task.getErrorMessage()).isNull();
+    assertThat(task.getFinishedAt()).isNull();
+    assertThat(task.getTimeoutAt()).isNull();
+    assertThat(task.getExecutionLog()).isNull();
+    verify(taskRepository, never()).findAllByStatusOrderByCreatedAtAsc("PENDING");
+  }
 
-    service.reapAbandonedPendingTasks(Instant.now());
+  @ParameterizedTest
+  @ValueSource(longs = {0L, 30L, 300L, 259200L, 8640000L})
+  void pendingTaskIsNeverScannedOrCancelledBasedOnAge(long ageSeconds) {
+    SecurityTask waiting = pending(41L, Instant.now().minusSeconds(ageSeconds));
+    when(taskRepository.findAllByStatusOrderByCreatedAtAsc("PENDING")).thenReturn(List.of(waiting));
 
-    assertThat(stuck.getStatus()).isEqualTo("CANCELLED");
-    assertThat(stuck.getTerminationReason()).isEqualTo("ABANDONED_PENDING");
-    assertThat(stuck.getErrorMessage()).contains("排队状态");
-    assertThat(stuck.getFinishedAt()).isNotNull();
-    assertThat(stuck.getExecutionLog()).contains("长期处于排队状态");
+    service.reapStaleRunningTasks();
+
+    assertPendingUntouched(waiting);
+    verify(taskRepository, never()).save(any(SecurityTask.class));
+    verifyNoInteractions(auditService, progressEvents);
   }
 
   @Test
   void recentlyQueuedTaskIsLeftAlone() {
-    // 刚入队的任务可能只是在等并发槽位，不能误杀
     SecurityTask fresh = pending(50L, Instant.now().minusSeconds(30));
     when(taskRepository.findAllByStatusOrderByCreatedAtAsc("PENDING")).thenReturn(List.of(fresh));
 
-    service.reapAbandonedPendingTasks(Instant.now());
+    service.reapStaleRunningTasks();
 
-    assertThat(fresh.getStatus()).isEqualTo("PENDING");
+    assertPendingUntouched(fresh);
     verify(taskRepository, never()).save(any(SecurityTask.class));
   }
 
   @Test
-  void taskWithLiveWorkerIsNotReaped() {
+  void staleRunningTaskWithLiveWorkerIsNotReaped() {
     Instant longAgo = Instant.now().minus(3, ChronoUnit.DAYS);
     SecurityTask live = pending(60L, longAgo);
+    live.setStatus("RUNNING");
+    live.setStartedAt(longAgo);
+    live.setProgressUpdatedAt(longAgo);
     executionControl.registerWorker(60L, Thread.currentThread());
     try {
-      when(taskRepository.findAllByStatusOrderByCreatedAtAsc("PENDING")).thenReturn(List.of(live));
+      when(taskRepository.findAllByStatusOrderByCreatedAtAsc("RUNNING")).thenReturn(List.of(live));
 
-      service.reapAbandonedPendingTasks(Instant.now());
+      service.reapStaleRunningTasks();
 
-      assertThat(live.getStatus()).isEqualTo("PENDING");
+      assertThat(live.getStatus()).isEqualTo("RUNNING");
+      assertThat(live.getTerminationReason()).isNull();
+      assertThat(live.getErrorMessage()).isNull();
+      assertThat(live.getFinishedAt()).isNull();
+      verify(taskRepository, never()).save(any(SecurityTask.class));
+      verify(taskRepository, never()).findAllByStatusOrderByCreatedAtAsc("PENDING");
     } finally {
       executionControl.clear(60L);
     }
   }
 
   @Test
-  void queuedAtIsPreferedOverCreatedAt() {
-    // 任务创建很久但后来才真正入队排队，应从入队时间算起，不按创建时间误杀
+  void oldPendingTaskWithFreshQueueTimestampIsNotCancelled() {
     SecurityTask queuedLate = pending(70L, Instant.now().minus(3, ChronoUnit.DAYS));
-    queuedLate.setQueueStartedAt(Instant.now().minusSeconds(10));
+    Instant queuedAt = Instant.now().minusSeconds(10);
+    queuedLate.setQueueEnteredAt(queuedAt);
     when(taskRepository.findAllByStatusOrderByCreatedAtAsc("PENDING")).thenReturn(List.of(queuedLate));
-
-    service.reapAbandonedPendingTasks(Instant.now());
-
-    assertThat(queuedLate.getStatus()).isEqualTo("PENDING");
-  }
-
-  @Test
-  void scheduledSweepAlsoReapsPending() {
-    // 定时清扫（原方法）必须把 PENDING 一并处理，否则僵尸永远不会被清理
-    Instant longAgo = Instant.now().minus(3, ChronoUnit.DAYS);
-    SecurityTask stuck = pending(80L, longAgo);
-    when(taskRepository.findAllByStatusOrderByCreatedAtAsc("RUNNING")).thenReturn(List.of());
-    when(taskRepository.findAllByStatusOrderByCreatedAtAsc("PENDING")).thenReturn(List.of(stuck));
 
     service.reapStaleRunningTasks();
 
-    assertThat(stuck.getStatus()).isEqualTo("CANCELLED");
-    assertThat(stuck.getTerminationReason()).isEqualTo("ABANDONED_PENDING");
+    assertPendingUntouched(queuedLate);
+    assertThat(queuedLate.getQueueEnteredAt()).isEqualTo(queuedAt);
+    assertThat(queuedLate.getQueueStartedAt()).isNull();
+    verify(taskRepository, never()).save(any(SecurityTask.class));
+  }
+
+  @Test
+  void scheduledSweepReapsStaleRunningTaskButLeavesOldPendingUntouched() {
+    Instant longAgo = Instant.now().minus(3, ChronoUnit.DAYS);
+    SecurityTask waiting = pending(80L, longAgo);
+    SecurityTask zombie = pending(81L, longAgo);
+    zombie.setStatus("RUNNING");
+    zombie.setStartedAt(longAgo);
+    zombie.setProgressUpdatedAt(longAgo);
+    zombie.setAuthorizationSnapshotHash("authorization-hash");
+    when(taskRepository.findAllByStatusOrderByCreatedAtAsc("RUNNING")).thenReturn(List.of(zombie));
+    when(taskRepository.findAllByStatusOrderByCreatedAtAsc("PENDING")).thenReturn(List.of(waiting));
+
+    service.reapStaleRunningTasks();
+
+    assertPendingUntouched(waiting);
+    assertThat(zombie.getStatus()).isEqualTo("TIMEOUT");
+    assertThat(zombie.getTerminationReason()).isEqualTo("ZOMBIE_REAPED");
+    assertThat(zombie.getErrorMessage()).isNotBlank();
+    assertThat(zombie.getProgressMessage()).isEqualTo(zombie.getErrorMessage());
+    assertThat(zombie.getFinishedAt()).isNotNull();
+    assertThat(zombie.getTimeoutAt()).isNotNull();
+    assertThat(zombie.getExecutionLog()).contains("僵尸任务回收");
+    verify(taskRepository).save(zombie);
+    verify(taskRepository, never()).save(waiting);
+    verify(progressEvents).publish(zombie, null);
+    verify(auditService).record("EXECUTE_TOOL", "TASK", 81L, zombie.getErrorMessage(),
+        "TIMEOUT", 81L, "authorization-hash");
+  }
+
+  @Test
+  void recentRunningHeartbeatProtectsTheWorkerEvenWhenItsTaskIsOld() {
+    Instant longAgo = Instant.now().minus(3, ChronoUnit.DAYS);
+    SecurityTask active = pending(90L, longAgo);
+    active.setStatus("RUNNING");
+    active.setStartedAt(longAgo);
+    active.setProgressUpdatedAt(Instant.now().minusSeconds(30));
+    when(taskRepository.findAllByStatusOrderByCreatedAtAsc("RUNNING")).thenReturn(List.of(active));
+
+    service.reapStaleRunningTasks();
+
+    assertThat(active.getStatus()).isEqualTo("RUNNING");
+    assertThat(active.getTerminationReason()).isNull();
+    assertThat(active.getErrorMessage()).isNull();
+    assertThat(active.getFinishedAt()).isNull();
+    verify(taskRepository, never()).save(any(SecurityTask.class));
+    verify(taskRepository, never()).findAllByStatusOrderByCreatedAtAsc("PENDING");
   }
 }

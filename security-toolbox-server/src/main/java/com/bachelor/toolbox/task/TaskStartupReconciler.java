@@ -16,14 +16,15 @@ import org.springframework.stereotype.Component;
  * FAILED/TIMEOUT，会一直停在 RUNNING/PENDING/PREPARING。R300 只在「清空业务数据」入口做了对账，
  * 任务列表、仪表盘、通知仍显示"执行中"，用户无法判断哪些是僵尸任务。
  *
- * <p>本组件在 {@link ApplicationReadyEvent} 统一对账一次：内存中没有任何 worker 的残留行
- * 一律标记为 FAILED（附可读原因并写审计），使重启后的状态与真实执行情况一致。
+ * <p>本组件在 {@link ApplicationReadyEvent} 统一对账一次：没有执行器的 RUNNING/PREPARING
+ * 残留行标记为 FAILED；尚未开始的 PENDING 保留在数据库队列，由调度器继续派发，不自动重放
+ * 已经开始过的工具任务。
  */
 @Component
 public class TaskStartupReconciler implements org.springframework.core.Ordered {
   private static final Logger LOG = LoggerFactory.getLogger(TaskStartupReconciler.class);
   private static final List<String> INTERRUPTED_STATUSES =
-      List.of("RUNNING", "PENDING", "PREPARING");
+      List.of("RUNNING", "PREPARING");
 
   private final SecurityTaskRepository tasks;
   private final TaskExecutionControlService executionControl;
@@ -57,6 +58,7 @@ public class TaskStartupReconciler implements org.springframework.core.Ordered {
   }
 
   @EventListener(ApplicationReadyEvent.class)
+  @org.springframework.core.annotation.Order(org.springframework.core.Ordered.HIGHEST_PRECEDENCE)
   public void reconcileInterruptedTasks() {
     int healed = 0;
     for (String status : INTERRUPTED_STATUSES) {

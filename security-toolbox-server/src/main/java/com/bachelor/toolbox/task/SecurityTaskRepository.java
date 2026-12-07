@@ -13,6 +13,42 @@ import org.springframework.transaction.annotation.Transactional;
 public interface SecurityTaskRepository extends JpaRepository<SecurityTask, Long> {
   java.util.Optional<SecurityTask> findByRetryRequestKey(String retryRequestKey);
 
+  interface DispatchCandidate {
+    Long getId();
+    Long getTargetId();
+  }
+
+  @Query("""
+      select task.id as id, task.targetId as targetId from SecurityTask task
+      where task.status = 'PENDING' and task.id > :afterId order by task.id asc
+      """)
+  List<DispatchCandidate> findDispatchCandidates(@Param("afterId") long afterId, Pageable pageable);
+
+  @Modifying(clearAutomatically = true, flushAutomatically = true)
+  @Transactional
+  @Query("""
+      update SecurityTask task set task.status = 'RUNNING', task.queueClaimKey = :claimKey,
+        task.startedAt = :now, task.queueStartedAt = :now, task.progressUpdatedAt = :now,
+        task.progressMessage = '正在准备执行', task.progress = 5
+      where task.id = :id and task.status = 'PENDING'
+        and (task.workflowRunId is null or exists
+          (select run.id from WorkflowRun run
+           where run.id = task.workflowRunId and run.status = 'RUNNING'))
+      """)
+  int claimPendingTask(@Param("id") Long id, @Param("claimKey") String claimKey, @Param("now") Instant now);
+
+  @Modifying(clearAutomatically = true, flushAutomatically = true)
+  @Transactional
+  @Query("""
+      update SecurityTask task set task.status = 'PENDING', task.queueClaimKey = null,
+        task.startedAt = null, task.queueStartedAt = null, task.progressUpdatedAt = :now,
+        task.progressMessage = :message, task.progress = 0
+      where task.id = :id and task.status = 'RUNNING' and task.queueClaimKey = :claimKey
+        and task.progress = 5
+      """)
+  int requeueUnstartedClaim(@Param("id") Long id, @Param("claimKey") String claimKey,
+      @Param("message") String message, @Param("now") Instant now);
+
   @Modifying(clearAutomatically = true, flushAutomatically = true)
   @Transactional
   @Query("""

@@ -14,7 +14,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.event.EventListener;
-import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
 /** Requires graph prerequisites to succeed and serial waiting barriers to finish. */
@@ -107,9 +106,10 @@ public class WorkflowTaskDependencyScheduler {
   }
 
   @EventListener
-  @Async
-  public void onTerminal(TaskTerminalEvent ignored) {
-    drainBlockedTasks();
+  public void onTerminal(TaskTerminalEvent event) {
+    // The dispatcher coalesces dependency work; do not put one async job per
+    // completed task into the shared, bounded Spring executor.
+    execution.executeAsync(event.taskId());
   }
 
   @EventListener(ApplicationReadyEvent.class)

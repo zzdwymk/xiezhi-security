@@ -14,13 +14,15 @@ public class TaskExecutionControlService {
   private final int perTargetLimit;
   private final ConcurrentHashMap<Long, Semaphore> targets = new ConcurrentHashMap<>();
   private final Set<Long> cancellations = ConcurrentHashMap.newKeySet();
+  private final Set<Long> reservations = ConcurrentHashMap.newKeySet();
   private final ConcurrentHashMap<Long, Thread> workers = new ConcurrentHashMap<>();
   private final AtomicInteger maxConcurrentTasks;
 
   public TaskExecutionControlService(
       @Value("${toolbox.execution.max-concurrent-tasks:3}") int globalLimit,
       @Value("${toolbox.execution.max-concurrent-tasks-per-target:3}") int perTargetLimit) {
-    int initial = Math.max(TaskExecutionSetting.MAX_CONCURRENT_LOWER_BOUND, globalLimit);
+    int initial = Math.max(TaskExecutionSetting.MAX_CONCURRENT_LOWER_BOUND,
+        Math.min(TaskExecutionSetting.MAX_CONCURRENT_UPPER_BOUND, globalLimit));
     this.maxConcurrentTasks = new AtomicInteger(initial);
     this.global = new AdjustableSemaphore(initial);
     // This is the last-resort cap, not the primary ordering rule. Task grouping already keeps a
@@ -49,6 +51,39 @@ public class TaskExecutionControlService {
       throw new ApiException("任务等待并发配额时被中断");
     } finally {
       if (!handedOff && globalAcquired) global.release();
+    }
+  }
+
+  /** Reserve both limits without spending a worker thread waiting for a slot. */
+  public Permit tryAcquire(Long taskId, Long targetId) {
+    if (isCancellationRequested(taskId) || !global.tryAcquire()) return null;
+    boolean handedOff = false;
+    Semaphore[] acquired = new Semaphore[1];
+    try {
+      targets.compute(targetId, (ignored, current) -> {
+        Semaphore candidate = current == null ? new Semaphore(perTargetLimit, true) : current;
+        if (candidate.tryAcquire()) acquired[0] = candidate;
+        return acquired[0] == null ? current : candidate;
+      });
+      if (acquired[0] == null) return null;
+      Semaphore target = acquired[0];
+      if (!reservations.add(taskId)) {
+        releaseTargetPermit(targetId, target);
+        return null;
+      }
+      Runnable release = () -> {
+        releaseTargetPermit(targetId, target);
+        reservations.remove(taskId);
+        if (!workers.containsKey(taskId)) cancellations.remove(taskId);
+      };
+      if (isCancellationRequested(taskId)) {
+        release.run();
+        return null;
+      }
+      handedOff = true;
+      return new Permit(global, target, release);
+    } finally {
+      if (!handedOff) global.release();
     }
   }
 
@@ -104,13 +139,13 @@ public class TaskExecutionControlService {
   }
 
   /**
-   * True only when a live worker thread is still registered for the task. A RUNNING task whose
-   * worker is gone (e.g. the executor process was killed before it could write a terminal state) is
-   * a zombie and can be safely reaped.
+   * True for a live worker or a reserved task about to start one. The reservation
+   * closes the claim-to-thread-start gap used by cancellation and data reset;
+   * only a task with neither kind of execution ownership can be reaped.
    */
   public boolean hasActiveWorker(Long taskId) {
     Thread worker = workers.get(taskId);
-    return worker != null && worker.isAlive();
+    return reservations.contains(taskId) || (worker != null && worker.isAlive());
   }
 
   public void clear(Long taskId) {

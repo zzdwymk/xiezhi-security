@@ -101,6 +101,7 @@ class WorkflowRunServiceTests {
             });
     when(tasks.findAllByWorkflowRunIdOrderByCreatedAtAsc(42L))
         .thenAnswer(invocation -> List.copyOf(createdTasks));
+    when(runs.findRunIdsForTaskIds(any())).thenReturn(List.of(42L));
     when(taskService.createWorkflowTask(
             any(CreateTaskRequest.class),
             anyString(),
@@ -612,16 +613,20 @@ class WorkflowRunServiceTests {
     when(runs.findByIdForUpdate(42L)).thenReturn(Optional.of(run));
 
     service.onTaskTerminal(new TaskTerminalEvent(11L));
+    assertThat(run.getStatus()).isEqualTo("RUNNING");
+    org.mockito.Mockito.verifyNoInteractions(notifications);
+    service.refreshQueuedRuns(false);
 
     Transactional transaction =
         WorkflowRunService.class
-            .getDeclaredMethod("onTaskTerminal", TaskTerminalEvent.class)
+            .getDeclaredMethod("refreshQueuedRuns", boolean.class)
             .getAnnotation(Transactional.class);
 
     assertThat(run.getStatus()).isEqualTo("COMPLETED");
     verify(notifications).publish(eq("workflow:42:COMPLETED"), eq(PROJECT_ID), eq(false),
         eq("workflow"), eq("success"), anyString(), anyString(), eq("/workflow?runId=42"), eq(List.of("HIGH")));
     service.onTaskTerminal(new TaskTerminalEvent(11L));
+    service.refreshQueuedRuns(false);
     verify(notifications).findingSeverities(List.of(11L));
     org.mockito.Mockito.verifyNoMoreInteractions(notifications);
     assertThat(run.getFinishedAt()).isNotNull();
@@ -630,7 +635,7 @@ class WorkflowRunServiceTests {
             WorkflowRunService.class
                 .getDeclaredMethod("onTaskTerminal", TaskTerminalEvent.class)
                 .isAnnotationPresent(Async.class))
-        .isTrue();
+        .isFalse();
 
     service.clear(42L);
 
@@ -651,6 +656,7 @@ class WorkflowRunServiceTests {
     when(runs.findByIdForUpdate(42L)).thenReturn(Optional.of(run));
 
     service.onTaskTerminal(new TaskTerminalEvent(11L));
+    service.refreshQueuedRuns(false);
 
     assertThat(run.getStatus()).isEqualTo("STOPPED");
     org.mockito.Mockito.verifyNoInteractions(notifications);
@@ -673,6 +679,9 @@ class WorkflowRunServiceTests {
 
     service.onTaskTerminal(new TaskTerminalEvent(11L));
     service.onTaskTerminal(new TaskTerminalEvent(11L));
+    service.refreshQueuedRuns(false);
+    service.onTaskTerminal(new TaskTerminalEvent(11L));
+    service.refreshQueuedRuns(false);
 
     verify(notifications).publish(eq("workflow:42:PARTIAL_FAILED"), eq(PROJECT_ID), eq(false),
         eq("workflow"), eq("warning"), anyString(), anyString(), eq("/workflow?runId=42"), eq(List.of("HIGH")));

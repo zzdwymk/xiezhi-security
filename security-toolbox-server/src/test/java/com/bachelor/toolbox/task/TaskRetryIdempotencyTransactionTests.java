@@ -296,14 +296,24 @@ class TaskRetryIdempotencyTransactionTests {
   }
 
   @Test
-  void queueRejectionIsCommittedAndReplayDoesNotEnqueueAgain() {
-    doThrow(new RuntimeException("queue full")).when(execution).executeAsync(anyLong());
-    var first = service.retry(original.getId(), "full-queue");
-    assertThat(tasks.findById(first.getId()).orElseThrow().getStatus()).isEqualTo("REJECTED");
-    var replay = service.retry(original.getId(), "full-queue");
+  void failedQueueWakeUpKeepsCommittedPendingRetryAndReplayDoesNotWakeAgain() {
+    original.setStatus("REJECTED");
+    original.setErrorMessage("旧版本的队列拒绝记录");
+    tasks.saveAndFlush(original);
+    doThrow(new RuntimeException("queue wake-up unavailable")).when(execution).executeAsync(anyLong());
+    var first = service.retry(original.getId(), "wake-failure");
+    var persisted = tasks.findById(first.getId()).orElseThrow();
+    assertThat(persisted.getStatus()).isEqualTo("PENDING");
+    assertThat(persisted.getErrorMessage()).isNull();
+    assertThat(persisted.getQueueEnteredAt()).isNotNull();
+    var replay = service.retry(original.getId(), "wake-failure");
     assertThat(replay.getId()).isEqualTo(first.getId());
-    assertThat(replay.getStatus()).isEqualTo("REJECTED");
-    verify(execution, times(1)).executeAsync(anyLong());
+    assertThat(replay.getStatus()).isEqualTo("PENDING");
+    assertThat(replay.getErrorMessage()).isNull();
+    assertThat(tasks.findById(original.getId()).orElseThrow().getStatus()).isEqualTo("REJECTED");
+    assertThat(tasks.findById(original.getId()).orElseThrow().getErrorMessage()).isEqualTo("旧版本的队列拒绝记录");
+    assertThat(tasks.count()).isEqualTo(2);
+    verify(execution, times(1)).executeAsync(first.getId());
   }
 
   @Test

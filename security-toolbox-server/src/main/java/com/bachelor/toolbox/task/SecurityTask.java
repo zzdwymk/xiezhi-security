@@ -10,7 +10,7 @@ import lombok.Setter;
 @Setter
 @NoArgsConstructor
 @Entity
-@Table(name = "security_tasks")
+@Table(name = "security_tasks", indexes = @Index(name = "idx_security_tasks_status_id", columnList = "status,id"))
 public class SecurityTask {
   @Id
   @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -122,6 +122,11 @@ public class SecurityTask {
 
   /** Finding that explicitly initiated this regression task, if any. */
   private Long sourceFindingId;
+
+  /** Internal ownership token for an atomic queue claim; never part of the public task payload. */
+  @com.fasterxml.jackson.annotation.JsonIgnore
+  @Column(length = 36)
+  private String queueClaimKey;
 
   @Column(length = 32)
   private String terminationReason;

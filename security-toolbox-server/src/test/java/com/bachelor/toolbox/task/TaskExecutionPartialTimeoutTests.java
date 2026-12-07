@@ -267,7 +267,7 @@ class TaskExecutionPartialTimeoutTests {
 
     void execute() {
       new TaskExecutionService(tasks, findings, targets, projects, registry, audit, mapper,
-          snapshots, control, progress, authorization).executeAsync(42L);
+          snapshots, control, progress, authorization).executeNow(42L);
     }
 
     void assertTimedOut() {

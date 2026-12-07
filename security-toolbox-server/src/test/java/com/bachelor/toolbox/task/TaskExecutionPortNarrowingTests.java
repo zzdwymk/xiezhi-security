@@ -100,7 +100,7 @@ class TaskExecutionPortNarrowingTests {
     when(taskRepository.findAllById(List.of(11L)))
         .thenReturn(List.of(probe(11L, "[80,443,8080]")));
 
-    service.executeAsync(500L);
+    service.executeNow(500L);
 
     @SuppressWarnings("unchecked")
     ArgumentCaptor<Map<String, Object>> captor = ArgumentCaptor.forClass(Map.class);
@@ -121,7 +121,7 @@ class TaskExecutionPortNarrowingTests {
     when(taskRepository.findAllById(List.of(11L)))
         .thenReturn(List.of(probe(11L, "[80,443,8080]")));
 
-    service.executeAsync(500L);
+    service.executeNow(500L);
 
     @SuppressWarnings("unchecked")
     ArgumentCaptor<Map<String, Object>> captor = ArgumentCaptor.forClass(Map.class);
@@ -143,7 +143,7 @@ class TaskExecutionPortNarrowingTests {
     when(taskRepository.findAllById(List.of(11L)))
         .thenReturn(List.of(probe(11L, "[80,443,8080]")));
 
-    service.executeAsync(500L);
+    service.executeNow(500L);
 
     @SuppressWarnings("unchecked")
     ArgumentCaptor<Map<String, Object>> captor = ArgumentCaptor.forClass(Map.class);
@@ -166,7 +166,7 @@ class TaskExecutionPortNarrowingTests {
     all.append("]");
     when(taskRepository.findAllById(List.of(11L))).thenReturn(List.of(probe(11L, all.toString())));
 
-    service.executeAsync(500L);
+    service.executeNow(500L);
 
     @SuppressWarnings("unchecked")
     ArgumentCaptor<Map<String, Object>> captor = ArgumentCaptor.forClass(Map.class);
@@ -187,7 +187,7 @@ class TaskExecutionPortNarrowingTests {
     arrange(task, tool);
     when(taskRepository.findAllById(List.of(11L))).thenReturn(List.of());
 
-    service.executeAsync(500L);
+    service.executeNow(500L);
 
     @SuppressWarnings("unchecked")
     ArgumentCaptor<Map<String, Object>> captor = ArgumentCaptor.forClass(Map.class);
@@ -205,7 +205,7 @@ class TaskExecutionPortNarrowingTests {
     when(taskRepository.findAllById(List.of(11L)))
         .thenReturn(List.of(probe(11L, "[80,443,8080]")));
 
-    service.executeAsync(500L);
+    service.executeNow(500L);
 
     @SuppressWarnings("unchecked")
     ArgumentCaptor<Map<String, Object>> captor = ArgumentCaptor.forClass(Map.class);

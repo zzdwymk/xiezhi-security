@@ -107,7 +107,7 @@ class TaskExecutionServiceTests {
             progressEvents,
             authorization);
 
-    service.executeAsync(42L);
+    service.executeNow(42L);
 
     assertThat(task.getStatus()).isEqualTo(expectedStatus);
     assertThat(task.getTerminationReason()).isEqualTo(expectedTerminationReason);
@@ -187,7 +187,7 @@ class TaskExecutionServiceTests {
             executionControl,
             progressEvents,
             authorization)
-        .executeAsync(42L);
+        .executeNow(42L);
 
     assertThat(task.getStatus()).isEqualTo("FAILED");
     assertThat(task.getTerminationReason()).isEqualTo("FAILED");
@@ -254,7 +254,7 @@ class TaskExecutionServiceTests {
             executionControl,
             progressEvents,
             authorization)
-        .executeAsync(42L);
+        .executeNow(42L);
 
     var captor = org.mockito.ArgumentCaptor.forClass(com.bachelor.toolbox.finding.Finding.class);
     org.mockito.Mockito.verify(findingRepository, org.mockito.Mockito.atLeastOnce())
@@ -298,7 +298,7 @@ class TaskExecutionServiceTests {
         });
 
     new TaskExecutionService(repository, findings, targets, projects, registry, audit,
-        new ObjectMapper(), snapshots, control, progress, authorization).executeAsync(42L);
+        new ObjectMapper(), snapshots, control, progress, authorization).executeNow(42L);
 
     assertThat(task.getStatus()).isEqualTo("CANCELLED");
     assertThat(task.getTerminationReason()).isEqualTo("CANCELLED");
