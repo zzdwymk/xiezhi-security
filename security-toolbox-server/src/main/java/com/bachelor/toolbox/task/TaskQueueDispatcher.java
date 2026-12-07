@@ -40,6 +40,7 @@ public class TaskQueueDispatcher {
   private final WorkflowRunService workflowRuns;
   private long lastRunReconcileNanos;
   private final long intervalMs;
+  private final boolean autoStart;
   private final ScheduledExecutorService dispatcher;
   private final ThreadPoolExecutor workers;
   private final Set<Long> inFlight = ConcurrentHashMap.newKeySet();
@@ -53,13 +54,18 @@ public class TaskQueueDispatcher {
       TaskExecutionService execution,
       WorkflowTaskDependencyScheduler dependencies,
       WorkflowRunService workflowRuns,
-      @Value("${toolbox.execution.dispatch-interval-ms:500}") long intervalMs) {
+      @Value("${toolbox.execution.dispatch-interval-ms:500}") long intervalMs,
+      @Value("${toolbox.execution.dispatcher-auto-start:true}") boolean autoStart) {
     this.tasks = tasks;
     this.control = control;
     this.execution = execution;
     this.dependencies = dependencies;
     this.workflowRuns = workflowRuns;
     this.intervalMs = Math.max(100, intervalMs);
+    // Integration tests that assert exact interactions disable the background
+    // sweep; the periodic tick otherwise keeps dispatching leftover PENDING rows
+    // and races their strict verifyNoInteractions() checks.
+    this.autoStart = autoStart;
     this.dispatcher = Executors.newSingleThreadScheduledExecutor(threads("task-dispatch-"));
     // No second waiting queue: the database owns the backlog. Threads are
     // created only for tasks holding permits and never exceed the policy cap.
@@ -82,6 +88,7 @@ public class TaskQueueDispatcher {
   public synchronized void start() {
     if (ready || closed) return;
     ready = true;
+    if (!autoStart) return;
     dispatcher.scheduleWithFixedDelay(this::tick, 0, intervalMs, TimeUnit.MILLISECONDS);
   }
 

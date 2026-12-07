@@ -54,7 +54,7 @@ class TaskQueuePersistenceTests {
   private TaskQueueDispatcher queue(int global, int perTarget) {
     control = new TaskExecutionControlService(global, perTarget);
     queue = new TaskQueueDispatcher(tasks, control, execution,
-        mock(WorkflowTaskDependencyScheduler.class), mock(WorkflowRunService.class), 100);
+        mock(WorkflowTaskDependencyScheduler.class), mock(WorkflowRunService.class), 100, true);
     return queue;
   }
 

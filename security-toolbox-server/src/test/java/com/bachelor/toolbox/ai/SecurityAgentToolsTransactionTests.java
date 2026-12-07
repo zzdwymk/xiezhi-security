@@ -54,6 +54,7 @@ import org.springframework.boot.test.mock.mockito.SpyBean;
       "toolbox.ai.api-key=",
       "toolbox.ai.agent.max-active-tasks-per-project=2",
       "toolbox.ai.agent.max-active-tasks-per-target=2",
+      "toolbox.execution.dispatcher-auto-start=false",
       "toolbox.auth.admin-password=test-admin-password-7bbbe095d8724fcb",
       "toolbox.auth.jwt-secret=test-jwt-secret-cdc24d415ad843aa9ef313028ae9be30",
       "toolbox.traffic.mitm-ca-password=test-mitm-ca-password-1d6ad9b95b76490e",
