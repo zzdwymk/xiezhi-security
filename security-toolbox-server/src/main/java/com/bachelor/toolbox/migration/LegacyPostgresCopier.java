@@ -262,6 +262,11 @@ public final class LegacyPostgresCopier {
   private int copyTable(Connection source, Connection target, String table) throws SQLException {
     List<Column> columns = tableColumns(source, table);
     if (columns.isEmpty()) return 0;
+    Map<String, String> targetTypes = targetColumnTypes(target, table);
+    if (!targetTypes.isEmpty()) {
+      columns = columns.stream().filter(c -> targetTypes.containsKey(c.name())).toList();
+      if (columns.isEmpty()) return 0;
+    }
     String selectSql =
         "SELECT "
             + String.join(",", columns.stream().map(c -> quoted(c.name())).toList())
@@ -277,20 +282,31 @@ public final class LegacyPostgresCopier {
           int sqlType = src.getMetaData().getColumnType(i + 1);
           Object raw = src.getObject(i + 1);
           if (raw == null) {
-            insert.setNull(i + 1, sqlType);
+            int nullType =
+                switch (sqlType) {
+                  case Types.CLOB, Types.NCLOB, Types.LONGVARCHAR, Types.LONGNVARCHAR ->
+                      Types.VARCHAR;
+                  default -> sqlType;
+                };
+            insert.setNull(i + 1, nullType);
           } else if (raw instanceof byte[]) {
             insert.setBytes(i + 1, (byte[]) raw);
+          } else if (raw instanceof java.sql.Blob blob) {
+            insert.setBytes(i + 1, blob.getBytes(1, (int) blob.length()));
           } else {
             // 按源列的类型绑定（而非一律字符串），让 PostgreSQL 收到与目标列一致的原生类型
             //（如 bigint/timestamp/numeric），避免 “column is of type bigint but expression is varchar”。
             switch (sqlType) {
-              case Types.BIGINT, Types.INTEGER, Types.SMALLINT, Types.TINYINT ->
-                  insert.setObject(i + 1, Long.valueOf(String.valueOf(raw).trim()), sqlType);
+              case Types.BIGINT -> insert.setLong(i + 1, toLong(raw));
+              case Types.INTEGER -> insert.setInt(i + 1, (int) toLong(raw));
+              case Types.SMALLINT, Types.TINYINT -> insert.setShort(i + 1, (short) toLong(raw));
+              case Types.DOUBLE, Types.FLOAT -> insert.setDouble(i + 1, toDouble(raw));
+              case Types.REAL -> insert.setFloat(i + 1, (float) toDouble(raw));
               case Types.NUMERIC, Types.DECIMAL ->
                   insert.setBigDecimal(i + 1, new java.math.BigDecimal(String.valueOf(raw).trim()));
               case Types.BOOLEAN, Types.BIT ->
-                  insert.setBoolean(i + 1, Boolean.parseBoolean(String.valueOf(raw).trim()));
-case Types.DATE, Types.TIMESTAMP, Types.TIME, Types.TIMESTAMP_WITH_TIMEZONE,
+                  insert.setBoolean(i + 1, toBoolean(raw));
+              case Types.DATE, Types.TIMESTAMP, Types.TIME, Types.TIMESTAMP_WITH_TIMEZONE,
                   Types.TIME_WITH_TIMEZONE ->
                   insert.setObject(i + 1, convertTemporal(raw, sqlType), sqlType);
               case Types.CLOB, Types.LONGVARCHAR, Types.NCLOB, Types.LONGNVARCHAR ->
@@ -310,6 +326,24 @@ case Types.DATE, Types.TIMESTAMP, Types.TIME, Types.TIMESTAMP_WITH_TIMEZONE,
     }
     bumpIdentity(target, table, columns);
     return rows;
+  }
+
+  private static long toLong(Object raw) {
+    if (raw instanceof Number n) return n.longValue();
+    if (raw instanceof Boolean b) return b ? 1L : 0L;
+    return Long.parseLong(String.valueOf(raw).trim());
+  }
+
+  private static double toDouble(Object raw) {
+    if (raw instanceof Number n) return n.doubleValue();
+    return Double.parseDouble(String.valueOf(raw).trim());
+  }
+
+  private static boolean toBoolean(Object raw) {
+    if (raw instanceof Boolean b) return b;
+    if (raw instanceof Number n) return n.intValue() != 0;
+    String s = String.valueOf(raw).trim();
+    return "true".equalsIgnoreCase(s) || "1".equals(s);
   }
 
   // PostgreSQL 的 text/varchar 不允许包含 \u0000 空字节，也不接受非 UTF-8 字节序列。

@@ -7415,11 +7415,14 @@ function desktopH2SourceCandidates() {
   ];
   return candidates
     .filter((c) => fs.existsSync(c.file))
-    .map((c) => ({
-      ...c,
-      size: fs.statSync(c.file).size,
-      lastWriteTime: fs.statSync(c.file).lastWriteTime.toISOString(),
-    }))
+    .map((c) => {
+      const stat = fs.statSync(c.file);
+      return {
+        ...c,
+        size: stat.size,
+        lastWriteTime: stat.mtime.toISOString(),
+      };
+    })
     .sort((a, b) => b.lastWriteTime.localeCompare(a.lastWriteTime));
 }
 
