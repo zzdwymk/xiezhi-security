@@ -133,6 +133,7 @@ security-toolbox-web/scripts/*
 !security-toolbox-web/scripts/test-prompt-queue-logic.cjs
 !security-toolbox-web/scripts/test-ai-progress-browser.cjs
 !security-toolbox-web/scripts/test-ai-progress-view.cjs
+!security-toolbox-web/scripts/test-ai-approval-preview-browser.cjs
 !security-toolbox-web/scripts/test-ai-progress.cjs
 !security-toolbox-web/scripts/test-ai-relay-models.cjs
 !security-toolbox-web/scripts/test-ai-relay-runtime.cjs

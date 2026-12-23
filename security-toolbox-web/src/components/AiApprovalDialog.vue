@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { isAxiosError } from "axios";
 import type { ConversationMessage } from "../stores/conversations";
 import type { JudgeVerdictDocument } from "../api";
-import { apiFetch, getApiUrl } from "../apiClient";
+import { api } from "../apiClient";
 import { aiToolLabel } from "../utils/aiPresentation";
 import FluentIcon from "./FluentIcon.vue";
 
@@ -282,21 +283,49 @@ let nmapPreviewTimer: ReturnType<typeof setTimeout> | null = null;
 let nmapPreviewAbort: AbortController | null = null;
 
 function nmapPreviewKey(index: number, parameters: Record<string, any>): string {
-  return `${index}|${String(parameters?.mode || "quick")}|${String(parameters?.ports || "")}`;
+  return JSON.stringify([
+    props.message?.id,
+    props.message?.approvalId,
+    index,
+    String(parameters?.mode || "quick"),
+    String(parameters?.ports || "1-65535"),
+    executionHosts.value[0] || "",
+  ]);
 }
 
-function executeTargetArg(hosts: string[]): string {
-  return hosts.length ? hosts.join(" ") : "<目标>";
+function nmapCommandPreview(index: number, parameters: Record<string, any>): string {
+  return nmapPreviews.value[nmapPreviewKey(index, parameters)] || "";
 }
 
-/** 后端不可达时的兜底：只给绝不会有歧义的骨架，并明确说明这不是最终命令。 */
-function nmapPreviewFallback(hosts: string[]): string {
-  return `后端未返回命令预览：nmap -sT -n … ${executeTargetArg(hosts)}`;
+function nmapPreviewFailure(index: number, parameters: Record<string, any>): string {
+  return nmapPreviewFailures.value[nmapPreviewKey(index, parameters)] || "";
 }
 
-function nmapCommandPreview(index: number, parameters: Record<string, any>, hosts: string[]): string {
-  const key = nmapPreviewKey(index, parameters);
-  return nmapPreviews.value[key] ?? nmapPreviewFailures.value[key] ?? nmapPreviewFallback(hosts);
+function nmapPreviewErrorMessage(error: unknown): string {
+  if (!isAxiosError(error)) return "返回的命令预览无效，请重试。";
+  const status = error.response?.status;
+  if (status === 401) return "登录已失效，请重新登录后查看命令预览。";
+  if (status === 403) return "没有权限查看命令预览，请联系管理员。";
+  if (status === 404) return "当前后端版本不支持命令预览，请更新后端后重试。";
+  if (error.code === "ECONNABORTED" || error.code === "ETIMEDOUT") {
+    return "命令预览请求超时，请重试。";
+  }
+  return "命令预览暂时不可用，请检查后端连接后重试。";
+}
+
+function resetNmapPreviews() {
+  ++nmapPreviewSeq;
+  if (nmapPreviewTimer) clearTimeout(nmapPreviewTimer);
+  nmapPreviewTimer = null;
+  nmapPreviewAbort?.abort();
+  nmapPreviewAbort = null;
+  nmapPreviews.value = {};
+  nmapPreviewFailures.value = {};
+}
+
+function retryNmapPreviews() {
+  resetNmapPreviews();
+  void loadNmapPreviews();
 }
 
 async function loadNmapPreviews() {
@@ -315,7 +344,7 @@ async function loadNmapPreviews() {
   const failures: Record<string, string> = {};
   await Promise.all(
     pending.map(async ({ index }) => {
-      const parameters = editableParameters.value[index] || {};
+      const parameters = { ...(editableParameters.value[index] || {}) };
       const key = nmapPreviewKey(index, parameters);
       const query = new URLSearchParams({
         mode: String(parameters.mode || "quick"),
@@ -323,17 +352,17 @@ async function loadNmapPreviews() {
       });
       if (host) query.set("host", host);
       try {
-        const response = await apiFetch(getApiUrl(`/tools/nmap/preview?${query}`), {
+        // 统一客户端附加当前登录令牌，并继承鉴权失效处理与请求超时。
+        const { data: payload } = await api.get("/tools/nmap/preview", {
+          params: query,
           signal: controller.signal,
           headers: { Accept: "application/json" },
         });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const payload = await response.json();
-        if (typeof payload?.command === "string" && payload.command) next[key] = payload.command;
+        if (typeof payload?.command === "string" && payload.command.trim()) next[key] = payload.command.trim();
         else throw new Error("empty");
       } catch (error) {
         if (controller.signal.aborted) return;
-        failures[key] = nmapPreviewFallback(executionHosts.value);
+        failures[key] = nmapPreviewErrorMessage(error);
       }
     }),
   );
@@ -342,28 +371,6 @@ async function loadNmapPreviews() {
   nmapPreviews.value = next;
   nmapPreviewFailures.value = failures;
 }
-
-watch(
-  () => [
-    props.visible,
-    props.message?.id,
-    JSON.stringify(editableParameters.value),
-    executionHosts.value[0],
-  ],
-  () => {
-    if (nmapPreviewTimer) clearTimeout(nmapPreviewTimer);
-    nmapPreviewTimer = setTimeout(() => {
-      nmapPreviewTimer = null;
-      void loadNmapPreviews();
-    }, 200);
-  },
-  { immediate: true },
-);
-
-onBeforeUnmount(() => {
-  if (nmapPreviewTimer) clearTimeout(nmapPreviewTimer);
-  nmapPreviewAbort?.abort();
-});
 
 // 从授权目标地址里取出纯主机名（去掉 http(s):// 协议、路径、端口以外的查询等），
 // 用于命令预览展示真实目标，而不是占位符「<目标>」。
@@ -395,6 +402,28 @@ const executionHosts = computed<string[]>(() => {
   }
   return hosts;
 });
+
+watch(
+  () => [
+    props.visible,
+    props.message?.id,
+    props.message?.approvalId,
+    JSON.stringify(editableParameters.value),
+    executionHosts.value[0],
+  ],
+  () => {
+    // 参数或目标变化时立即撤销旧请求，防止防抖期间旧结果重新出现。
+    resetNmapPreviews();
+    if (!props.visible) return;
+    nmapPreviewTimer = setTimeout(() => {
+      nmapPreviewTimer = null;
+      void loadNmapPreviews();
+    }, 200);
+  },
+  { immediate: true },
+);
+
+onBeforeUnmount(resetNmapPreviews);
 
 const RISK_OPTIONS = [
   { value: 1, label: "1 级 (默认无害测试，不破坏数据)" },
@@ -775,10 +804,25 @@ function onApprove() {
                 "
                 class="approval-command-preview"
               >
-                <span class="approval-command-preview-label">本轮将执行命令</span>
-                <code class="approval-command-preview-code">{{
-                  nmapCommandPreview(index, editableParameters[index], executionHosts)
+                <span class="approval-command-preview-label">命令预览</span>
+                <code
+                  v-if="nmapCommandPreview(index, editableParameters[index])"
+                  class="approval-command-preview-code"
+                >{{
+                  nmapCommandPreview(index, editableParameters[index])
                 }}</code>
+                <div
+                  v-else-if="nmapPreviewFailure(index, editableParameters[index])"
+                  class="approval-command-preview-status"
+                >
+                  <span role="alert">{{ nmapPreviewFailure(index, editableParameters[index]) }}</span>
+                  <el-button type="primary" link :disabled="busy" @click="retryNmapPreviews">
+                    重试
+                  </el-button>
+                </div>
+                <span v-else class="approval-command-preview-status" role="status">
+                  正在生成命令预览…
+                </span>
               </div>
 
               <div v-else-if="!editableParameters[index] || !Object.keys(editableParameters[index]).length" class="approval-defaults-hint">
@@ -1367,6 +1411,16 @@ function onApprove() {
   color: var(--app-text);
   overflow-wrap: anywhere;
   white-space: pre-wrap;
+}
+
+.approval-command-preview-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--app-muted);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .approval-defaults-hint {
