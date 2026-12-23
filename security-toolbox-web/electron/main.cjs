@@ -4749,7 +4749,7 @@ async function startDesktopPostgres(binDir, dataDir, config) {
   const ctl = spawn(
     path.join(binDir, "pg_ctl.exe"),
     ["-D", dataDir, "-l", logFile, "-o", options, "-w", "start"],
-    { windowsHide: true, stdio: "ignore" },
+    { cwd: dataDir, windowsHide: true, stdio: "ignore" },
   );
   let ctlError = "";
   ctl.on("error", (err) => {

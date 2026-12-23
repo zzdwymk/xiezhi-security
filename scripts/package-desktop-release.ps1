@@ -61,6 +61,108 @@ $releaseSucceeded = $false
 $releaseStartedAt = Get-Date
 Write-Host ("Release run started at {0}." -f $releaseStartedAt.ToString('yyyy-MM-dd HH:mm:ss')) -ForegroundColor DarkGray
 
+# 读取指定进程的当前工作目录（CWD），用于识别“可执行文件不在 release 目录、但工作目录锁住 release 目录”的进程
+# （例如旧版桌面端通过 pg_ctl 启动的 cmd.exe 托管 PostgreSQL 包装进程）。
+function Get-ProcessCurrentDirectory([int]$processId) {
+    if ([IntPtr]::Size -ne 8) { return $null }
+    if (-not ('ReleaseProcessCwdProbe' -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class ReleaseProcessCwdProbe {
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROCESS_BASIC_INFORMATION {
+        public IntPtr Reserved1;
+        public IntPtr PebBaseAddress;
+        public IntPtr Reserved2_0;
+        public IntPtr Reserved2_1;
+        public IntPtr UniqueProcessId;
+        public IntPtr Reserved3;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr hObject);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool ReadProcessMemory(IntPtr hProcess, IntPtr lpBaseAddress, byte[] lpBuffer, int dwSize, out IntPtr lpNumberOfBytesRead);
+    [DllImport("ntdll.dll")]
+    static extern int NtQueryInformationProcess(IntPtr processHandle, int processInformationClass, ref PROCESS_BASIC_INFORMATION processInformation, int processInformationLength, out int returnLength);
+
+    public static string GetCwd(int pid) {
+        IntPtr handle = OpenProcess(0x0410, false, pid);
+        if (handle == IntPtr.Zero) return null;
+        try {
+            var pbi = new PROCESS_BASIC_INFORMATION();
+            int returnedLength;
+            if (NtQueryInformationProcess(handle, 0, ref pbi, Marshal.SizeOf(pbi), out returnedLength) != 0) return null;
+            if (pbi.PebBaseAddress == IntPtr.Zero) return null;
+            byte[] ptrBuf = new byte[8];
+            IntPtr bytesRead;
+            if (!ReadProcessMemory(handle, IntPtr.Add(pbi.PebBaseAddress, 0x20), ptrBuf, 8, out bytesRead)) return null;
+            IntPtr procParams = new IntPtr(BitConverter.ToInt64(ptrBuf, 0));
+            if (procParams == IntPtr.Zero) return null;
+            byte[] usBuf = new byte[16];
+            if (!ReadProcessMemory(handle, IntPtr.Add(procParams, 0x38), usBuf, 16, out bytesRead)) return null;
+            ushort strLen = BitConverter.ToUInt16(usBuf, 0);
+            IntPtr strPtr = new IntPtr(BitConverter.ToInt64(usBuf, 8));
+            if (strLen == 0 || strPtr == IntPtr.Zero) return null;
+            byte[] strBuf = new byte[strLen];
+            if (!ReadProcessMemory(handle, strPtr, strBuf, strLen, out bytesRead)) return null;
+            return System.Text.Encoding.Unicode.GetString(strBuf);
+        } catch {
+            return null;
+        } finally {
+            CloseHandle(handle);
+        }
+    }
+}
+"@
+    }
+    try {
+        return ConvertTo-NormalizedPath ([ReleaseProcessCwdProbe]::GetCwd($processId))
+    } catch {
+        return $null
+    }
+}
+
+function Test-PathUnderDirectory([string]$candidatePath, [string]$directoryPath) {
+    if (-not $candidatePath -or -not $directoryPath) { return $false }
+    $normalizedCandidate = ConvertTo-NormalizedPath $candidatePath
+    $normalizedDir = ConvertTo-NormalizedPath $directoryPath
+    if (-not $normalizedCandidate -or -not $normalizedDir) { return $false }
+    return $normalizedCandidate.Equals($normalizedDir, [StringComparison]::OrdinalIgnoreCase) -or
+        $normalizedCandidate.StartsWith($normalizedDir + '\', [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Write-LockingDirectoryProcessDiagnostics([string]$targetPath) {
+    if (-not (Get-Command Get-CimInstance -ErrorAction SilentlyContinue)) { return }
+    $normalizedTarget = ConvertTo-NormalizedPath $targetPath
+    if (-not $normalizedTarget) { return }
+    $holders = @()
+    foreach ($proc in (Get-CimInstance Win32_Process -Property ProcessId, Name, ExecutablePath, CommandLine -ErrorAction SilentlyContinue)) {
+        $cwd = Get-ProcessCurrentDirectory ([int]$proc.ProcessId)
+        if (Test-PathUnderDirectory $cwd $normalizedTarget) {
+            $holders += [PSCustomObject]@{
+                ProcessId   = [int]$proc.ProcessId
+                Name        = [string]$proc.Name
+                Cwd         = $cwd
+                CommandLine = [string]$proc.CommandLine
+            }
+        }
+    }
+    if ($holders.Count -gt 0) {
+        Write-Host "Processes holding a working-directory handle under '$normalizedTarget':" -ForegroundColor Yellow
+        foreach ($holder in $holders) {
+            Write-Host ("  PID {0} ({1}) CWD={2}" -f $holder.ProcessId, $holder.Name, $holder.Cwd) -ForegroundColor Yellow
+            if ($holder.CommandLine) {
+                Write-Host ("    CMD: {0}" -f $holder.CommandLine) -ForegroundColor DarkYellow
+            }
+        }
+    }
+}
+
 # Windows Defender / 杀软偶尔会在刚写出的工具有限锁文件几秒（尤其 fscan 这类会被扫描的工具）。
 # 对这类共享冲突做短暂重试，避免打包的"原子替换"阶段因瞬态文件锁而失败。
 function Move-ItemRetry {
@@ -76,7 +178,12 @@ function Move-ItemRetry {
             return
         } catch {
             $sharing = ($_ -is [System.IO.IOException]) -or ($_.Exception -is [System.IO.IOException]) -or $_.Exception.Message -match 'being used by another process'
-            if (-not $sharing -or $attempt -eq $Attempts) { throw }
+            if (-not $sharing -or $attempt -eq $Attempts) {
+                if ($sharing) {
+                    Write-LockingDirectoryProcessDiagnostics $Path
+                }
+                throw
+            }
             Start-Sleep -Milliseconds $DelayMs
         }
     }
@@ -224,6 +331,51 @@ function Stop-ServerJarAndReleaseProcesses {
     } | Sort-Object ProcessId -Unique | ForEach-Object {
         if (Test-WindowsProcessAlive ([int]$_.ProcessId)) {
             Stop-ProcessTreeAndVerify ([int]$_.ProcessId) 'desktop release process'
+        }
+    }
+
+    # 3) 清理工作目录仍停留在 desktop-release 内的托管 PostgreSQL 包装进程（cmd.exe / postgres.exe）。
+    #    历史版本通过 pg_ctl 启动时未指定 cwd，导致 cmd.exe 持有 win-unpacked 目录句柄而阻塞换目录。
+    if ($releaseDirectoryRoot) {
+        $afterRelease = @(Get-CimInstance Win32_Process -Property ProcessId, Name, ExecutablePath, CommandLine -ErrorAction SilentlyContinue)
+        foreach ($proc in $afterRelease) {
+            $procId = [int]$proc.ProcessId
+            if ($procId -eq $PID) { continue }
+            $cmdLine = [string]$proc.CommandLine
+            if ([string]::IsNullOrWhiteSpace($cmdLine)) { continue }
+            if ($cmdLine -notmatch '(?i)postgres\.exe' -or $cmdLine -notmatch '(?i)security-toolbox-desktop[\\/]postgresql-cluster') {
+                continue
+            }
+            $cwd = Get-ProcessCurrentDirectory $procId
+            if (-not (Test-PathUnderDirectory $cwd $releaseDirectoryRoot)) { continue }
+
+            # 优先使用 pg_ctl stop -m fast 优雅停止集群，避免下次启动触发崩溃恢复。
+            $pgMatch = [regex]::Match($cmdLine, '(?i)"([^"\r\n]*postgres\.exe)"|(?<!\S)([^\s"\r\n]*postgres\.exe)(?!\S)')
+            $dataMatch = [regex]::Match($cmdLine, '(?i)-D\s+"([^"\r\n]+)"|-D\s+([^\s"\r\n]+)')
+            if ($pgMatch.Success -and $dataMatch.Success) {
+                $pgExe = if ($pgMatch.Groups[1].Success) { $pgMatch.Groups[1].Value } else { $pgMatch.Groups[2].Value }
+                $pgDataDir = if ($dataMatch.Groups[1].Success) { $dataMatch.Groups[1].Value } else { $dataMatch.Groups[2].Value }
+                $pgCtl = Join-Path (Split-Path -Parent (ConvertTo-NormalizedPath $pgExe)) 'pg_ctl.exe'
+                if (Test-Path -LiteralPath $pgCtl -PathType Leaf) {
+                    Write-Host "Stopping managed desktop PostgreSQL holding release directory (PID $procId)..." -ForegroundColor Cyan
+                    $prevEap = $ErrorActionPreference
+                    try {
+                        $ErrorActionPreference = 'Continue'
+                        & $pgCtl -D (ConvertTo-NormalizedPath $pgDataDir) stop -m fast 2>&1 | Out-Null
+                    } finally {
+                        $ErrorActionPreference = $prevEap
+                    }
+                    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+                    while ((Test-WindowsProcessAlive $procId) -and [DateTime]::UtcNow -lt $deadline) {
+                        Start-Sleep -Milliseconds 150
+                    }
+                }
+            }
+            if (Test-WindowsProcessAlive $procId) {
+                Stop-ProcessTreeAndVerify $procId 'managed desktop PostgreSQL wrapper holding release directory'
+            } else {
+                Write-Host "Gracefully stopped managed desktop PostgreSQL wrapper (PID $procId)." -ForegroundColor DarkGray
+            }
         }
     }
 

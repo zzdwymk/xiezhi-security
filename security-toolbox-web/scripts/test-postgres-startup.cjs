@@ -50,6 +50,7 @@ async function verifyStartup(platform, dataDir) {
   assert.equal(call.executable, platformPath.join(binDir, "pg_ctl.exe"));
   assert.equal(call.args[call.args.indexOf("-D") + 1], dataDir, "existing cluster must be reused");
   assert.equal(call.args.at(-1), "start");
+  assert.equal(call.options.cwd, dataDir, "pg_ctl must run in dataDir so its cmd wrapper does not lock the app release directory");
   assert.equal(call.options.windowsHide, true);
   assert.equal(call.options.stdio, "ignore");
   const postgresOptions = call.args[call.args.indexOf("-o") + 1];
